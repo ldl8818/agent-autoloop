@@ -1,9 +1,9 @@
 // The clock's events. Failure cases: a schedule fires when it isn't due, twice for one moment, or on a schedule that has
-// just been changed; a hub asleep through several runs each of them (only the latest is owed) or none; a timer fires early,
+// just been changed, or by the old zone's clock once the timezone has changed; a hub asleep through several runs each of them (only the latest is owed) or none; a timer fires early,
 // twice, or doesn't wake its own thread in its session; writing the same key makes a second timer; cancelling leaves it; a
 // fired timer stops a new one being set under its key; a fired check doesn't name the event the source posted, or stops
-// naming it once a check is set by a check round; a question asked by a check loses that id when the timer is cleared;
-// a bad rules file stops the hub or isn't told; told every tick, or
+// naming it once a check is set by a check round, or once that round asks a question and the answer wakes the next (also
+// for a check this fork logged under its earlier `timer_events` field); a bad rules file stops the hub or isn't told; told every tick, or
 // the card stays after it's fixed; a rules file that is gone stops the hub, or isn't picked up when it's moved back, or
 // brings back a card the owner closed at every tick.
 // Cancelling a timer that isn't waiting spoils the receipt it's in; a timer coming due after its rule has gone stops the
@@ -19,9 +19,9 @@ const home = setup("schedule");
 const rulesFile = join(home, "rules.json");
 writeFileSync(rulesFile, readFileSync(process.env.AGENT_AUTOLOOP_RULES!, "utf8"));
 process.env.AGENT_AUTOLOOP_RULES = rulesFile;
-const { execute, reloadRules, tick } = await import("./hub.ts");
+const { execute, reloadRules, stateOf, tick } = await import("./hub.ts");
 const { ingest } = await import("./hub.ts");
-const { answer, claimNext, finish, started, heartbeat, cancel } = await import("./hub.ts");
+const { claimNext, finish, started, heartbeat, cancel, answer } = await import("./hub.ts");
 const { all, one, run } = await import("./storage.ts");
 
 const clean = () => {
@@ -82,6 +82,29 @@ test("a schedule that changes starts counting from the change", () => {
   changed.rules[4].when.cron = "*/5 * * * *";
   writeFileSync(rulesFile, JSON.stringify(changed));
   tick(at(121));
+});
+
+test("a timezone that changes moves a schedule to the new zone's clock from the change", () => {
+  clean();
+  const before = readFileSync(rulesFile, "utf8");
+  const morning = () => ticks().filter((key) => key.startsWith("早报@"));
+  // 10:00 in Shanghai: the morning one is next due tomorrow, but 09:00 in UTC is still to come today.
+  tick(at(0));
+  writeFileSync(rulesFile, JSON.stringify({ ...JSON.parse(before), timezone: "UTC" }));
+  tick(at(1));
+  const due = one<{ next_at: string }>("SELECT next_at FROM schedules WHERE rule = '早报'")!.next_at;
+  const shown = stateOf(at(1)).lines.find((line: { name: string }) => line.name === "早报")!.next;
+  assert.deepEqual(
+    [due, shown],
+    ["2026-10-18T09:00:00.000Z", due],
+    "what the status says is next is when it comes due",
+  );
+  tick(at(419));
+  assert.deepEqual(morning(), []);
+  tick(at(420));
+  assert.deepEqual(morning(), ["早报@2026-10-18T09:00:00.000Z"]);
+  writeFileSync(rulesFile, before);
+  tick(at(421));
 });
 
 test("a run's look-again fires once at its time, on its thread, in its session, with what it left", () => {
@@ -165,30 +188,69 @@ test("a run's look-again fires once at its time, on its thread, in its session, 
   );
 });
 
-test("an answer to a check's question still names the source event after the timer is cleared", () => {
+test("an answer to a question a check round asked still names the event the source posted", () => {
   clean();
-  ingest("app", { id: "feedback-1", type: "feedback.new", subject: "#1" }, at(0));
-  const original = claim("w1", at(0))!;
+  ingest("app", { id: "1", type: "feedback.new", subject: "#1" }, at(0));
+  const job = claim("w1", at(0))!;
+  started(job.run, job.token, { session: "s-1" }, at(0));
   finish(
-    original.run,
-    original.token,
-    { outcome: "done", later: [{ key: "check", at: new Date(at(2)).toISOString(), about: "复查反馈" }] },
+    job.run,
+    job.token,
+    { outcome: "done", later: [{ key: "recheck", at: new Date(at(60)).toISOString(), about: "看原站恢复了没有" }] },
     at(1),
   );
-  keepWorkersHere(at(2));
-  tick(at(2));
-  const check = claim("w1", at(2))!;
-  assert.deepEqual(check.context.timers[0].events, ["feedback-1"]);
+  keepWorkersHere(at(60));
+  tick(at(60));
+  // 11:00 is also when the five-minutely rule comes due, on the same worker.
+  let check = claim("w1", at(61))!;
+  if (check.rule.name !== "意见") {
+    finish(check.run, check.token, { outcome: "nothing" }, at(61));
+    check = claim("w1", at(61))!;
+  }
+  assert.equal(check.rule.name, "意见");
+  assert.deepEqual(
+    check.context.timers.map((t) => t.events),
+    [["1"]],
+    "the check round itself names the event the source posted",
+  );
   finish(
     check.run,
     check.token,
-    { outcome: "done", ask: [{ title: "关闭反馈？", text: "复查完成", options: ["关闭", "保留"] }] },
-    at(3),
+    { outcome: "done", ask: [{ title: "原站恢复了吗", text: "恢复了要不要接着做", options: ["接着做", "算了"] }] },
+    at(62),
   );
-  assert.deepEqual(all("SELECT id FROM timers"), []);
-  const card = one<{ id: number }>("SELECT id FROM cards WHERE run_id = ? AND kind = 'ask'", [check.run])!;
-  answer(card.id, { choice: 0, by: "me" }, at(4));
-  assert.deepEqual(claim("w1", at(4))!.context.answers[0].events, ["feedback-1"]);
+  assert.equal(
+    all("SELECT id FROM timers WHERE event_id IS NOT NULL").length,
+    0,
+    "the timer row is gone before the answer arrives, so the lineage cannot be read from it",
+  );
+  const asked = one<{ id: number }>("SELECT id FROM cards WHERE run_id = ?", [check.run])!.id;
+  answer(asked, { choice: 0, by: "me" }, at(63));
+  keepWorkersHere(at(63));
+  const woke = claim("w1", at(63))!;
+  assert.deepEqual(
+    woke.context.answers.map((a) => a.events),
+    [["1"]],
+    "the round the answer wakes names the event the source posted, not the timer that woke the check round",
+  );
+});
+
+test("a check fired under this fork's earlier field still names the event the source posted", async () => {
+  const { askedAbout } = await import("../kernel/query.ts");
+  // As the Mac Mini log holds it: the fired check's event carries `timer_events`, and its timer row is long gone.
+  const tables: Record<string, Record<string, any>[]> = {
+    events: [{ id: 7, key: "timer:3", type: "timer.due", timer_events: '["raised-1"]' }],
+    run_events: [{ run_id: 5, event_id: 7 }],
+    cards: [],
+    timers: [],
+  };
+  const matches = (row: Record<string, any>, match: Record<string, unknown>) =>
+    Object.entries(match).every(([column, value]) => row[column] === value);
+  const view = {
+    get: (table: string, key: unknown) => tables[table].find((row) => row.id === key),
+    select: (table: string, match: Record<string, unknown> = {}) => tables[table].filter((row) => matches(row, match)),
+  } as any;
+  assert.deepEqual(askedAbout(view, 5), ["raised-1"]);
 });
 
 test("cancelling a queued timer run removes its fired timer from the live projection", () => {

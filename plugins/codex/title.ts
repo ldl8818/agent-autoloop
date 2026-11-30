@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { commandLine } from "../../host/command.ts";
 import { eachLine } from "../../host/lines.ts";
 import { findProgram } from "../../worker/agents.ts";
-import { IN_THE_APP } from "./agent.ts";
+import { inTheApp } from "./agent.ts";
 import { connection } from "./connection.ts";
 
 type Rpc = (method: string, params: object) => Promise<any>;
@@ -120,7 +120,7 @@ async function run() {
   process.exitCode = code ?? 1;
   if (threadId && !stopping) {
     try {
-      await nameSession(program ?? findProgram("codex", () => IN_THE_APP), threadId, title);
+      await nameSession(program ?? findProgram("codex", inTheApp), threadId, title);
     } catch (error) {
       console.error(`Codex 标题未同步：${(error as Error).message}`);
     }

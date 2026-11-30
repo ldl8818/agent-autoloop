@@ -22,6 +22,7 @@ export type Card = {
   project?: string;
   /** Display-only name for an automatic notice whose stored title is its rule identifier. */
   taskTitle?: string;
+  lane?: string;
 };
 export type ChannelContext = {
   hub: Pick<Hub, "nextCard" | "delivered" | "failed" | "answer">;

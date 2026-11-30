@@ -1,15 +1,19 @@
 // Failure modes: empty/failed reviews pass; findings are unhandled but attested; Codex reads developer
 // config or memories, writes files, sees credentials, or executes a PR's programs/settings. Review receives a text snapshot;
+// a branch's own diff filter or external diff program runs while its changes are read for review;
 // what an octopus merge brings never reaches the reviewer, so it passes unseen; Git escapes a Chinese path so it matches no
-// pattern; a root file named like a commit is taken for one and the review can't finish; a Windows npm shim cannot start the reviewer.
-// Reviewers by agent: an agent's exemption passes a path reviewed in depth, or a review asked for by label; a change nobody
+// pattern; a root file named like a commit is taken for one and the review can't finish; a Windows npm shim cannot start the reviewer; a failed reviewer's
+// reason starts half way through a character.
+// Reviewers by agent: an agent's exemption passes a path the project always reviews, or a review asked for by label; a change nobody
 // declared, or declared by an account the project doesn't trust or for another PR, takes a listed agent's reviewer; a new
 // commit or a conflict resolved by hand keeps the declaration of the commit before it, while a clean sync with main loses it;
 // the model and depth set for a reviewer never reach Codex; a declaration its account took back still counts; a path Git
-// prints in quotes matches no pattern, so an exempt agent's change to a path reviewed in depth merges unreviewed.
+// prints in quotes matches no pattern, so an exempt agent's change to a path the project always reviews merges unreviewed.
+// Final change: code written and taken back on the branch, or brought by a sync with main, reaches the reviewer; tests
+// aren't set apart from the code they test, or a project's guard tests are read as lightly as other tests.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseReview, codexCommand, declaredAgent, depth, reviewDelivery } from "../plugins/delivery/review.ts";
+import { parseReview, codexCommand, declaredAgent, reviewDelivery } from "../plugins/delivery/review.ts";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,8 +28,9 @@ function reviewPullRequest(
   head: string,
   config: ReturnType<typeof settings>,
   source: { agent: string | null; required: boolean } = { agent: null, required: false },
+  body = "",
 ) {
-  const pr = { number: 7, head: { sha: head }, labels: source.required ? [{ name: "deliver-review" }] : [], body: "" };
+  const pr = { number: 7, head: { sha: head }, labels: source.required ? [{ name: "deliver-review" }] : [], body };
   const states = new Map<string, any[]>();
   if (source.agent)
     states.set(head, [
@@ -46,10 +51,23 @@ function reviewPullRequest(
     reviewerId: () => 1,
   });
 }
-test("a review must explicitly report a valid findings list", () => {
+test("a review must explicitly report a valid findings list, each with its level and how it happens", () => {
   assert.deepEqual(parseReview('{"findings":[]}'), []);
-  assert.equal(parseReview('{"findings":[{"title":"错误","text":"这里会丢数据"}]}').length, 1);
-  for (const text of ["", "Reviewer failed", "{}", '{"findings":null}', '{"findings":[{}]}'])
+  const finding = { level: "挡上线", title: "错误", how: "每次保存都会", text: "这里会丢数据" };
+  assert.deepEqual(parseReview(JSON.stringify({ findings: [finding, { ...finding, level: "建议" }] })), [
+    { ...finding, level: "block" },
+    { ...finding, level: "suggest" },
+  ]);
+  for (const text of [
+    "",
+    "Reviewer failed",
+    "{}",
+    '{"findings":null}',
+    '{"findings":[{}]}',
+    '{"findings":[{"title":"错误","text":"这里会丢数据"}]}',
+    JSON.stringify({ findings: [{ ...finding, level: "严重" }] }),
+    JSON.stringify({ findings: [{ ...finding, how: " " }] }),
+  ])
     assert.throws(() => parseReview(text));
 });
 test("Codex ignores developer configuration and only reads the review snapshot", () => {
@@ -141,17 +159,37 @@ function project(review: (stand: (name: string) => string[]) => object = () => (
     git,
     identity,
     commit,
+    config,
+    snapshot,
     write: (name: string, content: string) => {
       mkdirSync(join(repo, name, ".."), { recursive: true });
       writeFileSync(join(repo, name), content);
     },
-    review: (head: string, source?: { agent: string | null; required: boolean }) =>
-      reviewPullRequest(repo, snapshot, main, head, config, source),
+    review: (head: string, source?: { agent: string | null; required: boolean }, base = main) =>
+      reviewPullRequest(repo, snapshot, base, head, config, source),
     changes: () => readFileSync(join(snapshot, "1", "changes.txt"), "utf8"),
     reviewed: (name = "called") => existsSync(join(root, name)),
     [Symbol.dispose]: () => rmSync(root, { recursive: true, force: true }),
   };
 }
+test("a branch's own diff filter and external diff never run while its changes are read", async () => {
+  using p = project();
+  const ran = (name: string) => join(p.repo, "..", name);
+  const script = join(p.repo, "..", "filter.mjs");
+  writeFileSync(script, "import fs from 'node:fs';fs.writeFileSync(process.argv[2],'ran');\n");
+  const command = (name: string) => `"${process.execPath}" "${script}" "${ran(name)}"`;
+  // Both drivers run a program of this machine's own making, once a path in the branch names them.
+  p.git("config", "diff.evil.textconv", command("textconv"));
+  p.git("config", "diff.external", command("external"));
+  p.write(".gitattributes", "*.md diff=evil\n");
+  p.write("notes.md", "words only the branch wrote\n");
+  const head = p.commit();
+  assert.deepEqual(await p.review(head), []);
+  assert.ok(p.reviewed(), "the reviewer read the change");
+  assert.ok(!existsSync(ran("textconv")), "the branch's textconv driver never ran");
+  assert.ok(!existsSync(ran("external")), "the branch's external diff never ran");
+  assert.match(p.changes(), /words only the branch wrote/);
+});
 test("a branch with an octopus merge is reported, not reviewed without what the merge brought", async () => {
   using p = project();
   for (const name of ["one", "two"]) {
@@ -183,11 +221,68 @@ test("an ordinary merge still goes to the reviewer", async () => {
   assert.deepEqual(await p.review(p.git("rev-parse", "HEAD")), []);
   assert.ok(p.reviewed());
 });
+test("a reviewer that failed says why in whole characters, however its output was cut", async () => {
+  const failing = [process.execPath, "-e", "process.stderr.write('😀' + 'x'.repeat(999)); process.exit(1)"];
+  using p = project(() => ({ command: failing }));
+  p.write("app.ts", "export const version = 2;\n");
+  const head = p.commit();
+  await assert.rejects(p.review(head), (error: Error) => {
+    assert.ok(error.message.isWellFormed(), error.message);
+    assert.equal(error.message, `审查没有完成：${"x".repeat(999)}`);
+    return true;
+  });
+});
+test("a reviewer that stops before reading a long prompt fails the review, not the run", async () => {
+  const failing = [process.execPath, "-e", "process.stderr.write('no model'); process.exit(1)"];
+  using p = project(() => ({ command: failing }));
+  p.write("app.ts", "export const version = 2;\n");
+  const head = p.commit();
+  // A pull request description at GitHub's limit, with the review points and rules on top of it, is larger than the pipe
+  // a reviewer that has already exited no longer reads.
+  const body = "x".repeat(64 * 1024);
+  await assert.rejects(reviewPullRequest(p.repo, p.snapshot, p.main, head, p.config, undefined, body), {
+    message: "审查没有完成：no model",
+  });
+});
 test("a Chinese path still matches the settings", async () => {
   using p = project();
   p.write("docs/说明.md", "docs");
   assert.deepEqual(await p.review(p.commit()), { docsOnly: true });
   assert.ok(!p.reviewed());
+});
+test("the reviewer reads the branch's final change: code it wrote and took back, and what main brought, stay out", async () => {
+  using p = project();
+  p.git("switch", "-q", "-c", "topic", "main");
+  p.write("app.ts", "export const version = 'written then taken back';\n");
+  p.commit();
+  p.write("app.ts", "export const version = 1;\n");
+  p.write("kept.ts", "export const kept = true;\n");
+  p.commit();
+  p.git("switch", "-q", "main");
+  p.write("main.ts", "export const fromMain = true;\n");
+  const main = p.commit();
+  p.git("switch", "-q", "topic");
+  p.git(...p.identity, "merge", "-q", "--no-edit", "main");
+  assert.deepEqual(await p.review(p.git("rev-parse", "HEAD"), undefined, main), []);
+  const changes = p.changes();
+  assert.match(changes, /kept = true/);
+  assert.doesNotMatch(changes, /taken back/);
+  assert.doesNotMatch(changes, /fromMain/);
+});
+test("tests are set apart for a light read, except the project's guard tests and paths reviewed in depth", async () => {
+  using p = project(() => ({ xhigh: [".github/**/*"] }));
+  p.write(".github/workflows/ship.test.yml", "name: ship\n");
+  p.write("app.ts", "export const version = 2;\n");
+  p.write("tests/app.test.ts", "// checks the version\n");
+  p.write("tests/guard-writes.test.ts", "// guards the writes\n");
+  assert.deepEqual(await p.review(p.commit()), []);
+  const changes = p.changes();
+  const tests = changes.indexOf("# 测试");
+  assert.ok(tests > 0);
+  assert.ok(changes.indexOf("tests/app.test.ts") > tests);
+  assert.ok(changes.indexOf("tests/guard-writes.test.ts") < tests);
+  assert.ok(changes.indexOf("ship.test.yml") < tests);
+  assert.ok(changes.indexOf("app.ts") < tests);
 });
 test("a root file named like a commit is reviewed as a file", async () => {
   using p = project();
@@ -227,14 +322,10 @@ test("a change goes to the reviewer listed for its agent; one nobody declared or
   await q.review(q.commit());
   assert.ok(q.reviewed() && !q.reviewed("for-claude"));
 });
-test("the model and depth set for a reviewer reach Codex, and a path reviewed in depth raises the depth", () => {
+test("the model and depth set for a reviewer reach Codex", () => {
   const argv = codexCommand("/tmp/snapshot/output.json", "xhigh", "another-model");
   assert.equal(argv[argv.indexOf("-m") + 1], "another-model");
   assert.ok(argv.includes('model_reasoning_effort="xhigh"'));
-  assert.equal(depth(undefined, false), "high");
-  assert.equal(depth("medium", false), "medium");
-  assert.equal(depth("medium", true), "xhigh");
-  assert.equal(depth("max", true), "max");
 });
 test("only a trusted account's declaration for this PR names the agent, on this commit or the one a clean sync with main left it on", () => {
   using p = project();

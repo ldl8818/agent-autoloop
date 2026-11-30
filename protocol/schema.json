@@ -247,6 +247,11 @@
           "type": "string",
           "maxLength": 500
         },
+        "limitedUntil": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "(Z|[+-]\\d\\d:\\d\\d)$"
+        },
         "session": {
           "type": "string",
           "maxLength": 500
@@ -551,6 +556,12 @@
               "items": {
                 "$ref": "#/$defs/context-decided"
               }
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             }
           },
           "required": ["events", "answers", "timers", "waiting", "open", "decided"],
@@ -624,6 +635,12 @@
         },
         "link": {
           "type": ["string", "null"]
+        },
+        "rule": {
+          "type": ["string", "null"]
+        },
+        "lane": {
+          "type": "string"
         }
       },
       "required": [

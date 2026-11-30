@@ -32,8 +32,7 @@ test("a custom business program can be launched without Codex discoverable for m
       "--input-type=module",
       "-e",
       `
-    const {default: codex, IN_THE_APP} = await import(${JSON.stringify(new URL("../plugins/codex/agent.ts", import.meta.url).href)});
-    IN_THE_APP.length = 0;
+    const {default: codex} = await import(${JSON.stringify(new URL("../plugins/codex/agent.ts", import.meta.url).href)});
     const command = codex.command({ prompt: 'work', title: '项目｜目标', session: 'owned', resume: null,
       cwd: ${JSON.stringify(home)}, access: 'read', contextFile: '', folder: '', program: process.execPath });
     if (JSON.parse(command.at(-1)).program !== process.execPath) throw Error('business command was not constructed');

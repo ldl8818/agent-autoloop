@@ -81,8 +81,8 @@ const commandPlan = (command: string[]) =>
 
 /**
  * Whether a recorded round already did the review these reviewers would do now. A round's credit is what ran (each
- * reviewer's command, or its model at the depth it ran), not what the policy called it: an agent's deep reviewer and
- * the default reviewer raised to the same depth by a deep-review path are the same review.
+ * reviewer's command, or its model at the depth it ran), not what the policy called it: two reviewers with the
+ * same model and depth under different names are the same review.
  */
 export function reviewCovers(
   round: { signature: string; effort: string },
@@ -91,9 +91,8 @@ export function reviewCovers(
 ) {
   const ran = round.effort.split(" + ");
   const done = round.signature.split(" + ").map((entry, index) => {
-    // Entries are "command/hash", "name/model[@configured depth]", or a bare model from older rounds; the depth that ran is
-    // recorded apart.
-    const plan = entry.startsWith("command/") || !entry.includes("/") ? entry : entry.slice(entry.indexOf("/") + 1);
+    // Entries are "command/hash" or "name/model[@configured depth]"; the depth that ran is recorded apart.
+    const plan = entry.startsWith("command/") ? entry : entry.slice(entry.indexOf("/") + 1);
     return `${plan.replace(/@[a-z]+$/, "")}@${ran[index]}`;
   });
   return reviewers.every(({ command, model = DEFAULT_MODEL }, index) => {
@@ -106,17 +105,6 @@ export function reviewCovers(
 
 export function reviewSignature(reviewers: NamedReviewer[]) {
   const model = DEFAULT_MODEL;
-  if (reviewers.length === 1) {
-    const [reviewer] = reviewers;
-    // Match the name that older rounds used for the default plan.
-    if (
-      reviewer.name === "codex" &&
-      (reviewer.model ?? model) === model &&
-      (reviewer.effort ?? "high") === "high" &&
-      !reviewer.command
-    )
-      return model;
-  }
   return reviewers
     .map(({ name, model: selected = model, effort = "high", command }) => {
       if (command) return commandPlan(command);
