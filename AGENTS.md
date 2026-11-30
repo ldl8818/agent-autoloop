@@ -1,6 +1,34 @@
-# 给改这个仓库的 Agent
+# Agent Autoloop 项目规范
 
-先读 [docs/protocol.md](docs/protocol.md) 和 [架构图](docs/architecture.svg)：它们说明最终实现。
+## 项目定位与核心功能
+
+零运行时依赖的命令行 Agent 自动化调度中台（Node 24 + TypeScript），内核只负责事件接收、规则匹配、任务派发与事实记录，外部能力均以插件接入。设计真源先读 [docs/protocol.md](docs/protocol.md) 和 [架构图](docs/architecture.svg)。
+
+- 事件溯源与挂起零消耗：状态由只追加事实日志持久化，等待人工决策时进程直接退出，回答后接续原会话。
+- 插件化扩展与交付流水线：事件来源、Agent、通知通道与 GitHub PR 交付流水线均解耦为可插拔模块。
+
+## 核心目录结构
+
+```text
+agent-autoloop/
+├── kernel/          # 纯内核：决策、事实日志、状态投影、到期任务、规则匹配与卡片表单
+├── host/            # 运行外壳：HTTP、SQLite、时钟、配置、状态汇总、后台服务与插件加载
+├── protocol/        # 通信协议、JSON Schema、输入校验、HTTP 客户端与一致性检查
+├── worker/          # 接单程序：领活、执行 Agent、心跳、停止与回执提交
+├── cli/、bin/       # 命令行工具与入口（status、answer、why、MCP、更新与卸载）
+├── plugins/         # 内置事件、Agent、通知通道与交付插件
+├── sim/、tests/     # 行为测试、随机模拟、有界穷举、强杀与变异检查
+├── docs/            # 通信协议、插件开发、状态机、架构图与本地定制说明
+├── examples/、skills/ # 场景模板、最小插件样例与正式配置手册
+└── scripts/         # 性能、真机、安装冒烟与 CI 分流脚本
+```
+
+## 文档入口
+
+- 项目说明与快速上手：[README.md](README.md)（英文版 [README.en.md](README.en.md)）
+- 当前进度与验证快照：[ROADMAP.md](ROADMAP.md)
+- 协议、插件与架构：[docs/protocol.md](docs/protocol.md)、[docs/plugins.md](docs/plugins.md)、[docs/architecture.svg](docs/architecture.svg)
+- 本地定制与安全安装：[docs/本地定制与维护.md](docs/本地定制与维护.md)、[INSTALL.md](INSTALL.md)、[SECURITY.md](SECURITY.md)、[CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## 原则
 
@@ -25,6 +53,24 @@
 - 升级正式服务时，核对已提交源码、安装记录和健康接口的版本，按正式服务环境运行 `doctor`，确认执行池与通道取得新心跳，并核对配置、历史数据及原暂停状态。安装方式改变时补隔离安装冒烟；真实客户端或业务结果未验时单独说明。
 - 本地新增或修改内核、事实日志持久化、调度／并发、权限隔离或协议语义，手工合并改变了这些行为，或定向检查发现相关风险时，补充对应深度检查。先覆盖具体失败与正常路径，再按风险选择短模拟、完整模拟／穷举、强杀或变异，不固定全跑。仅因上游提交涉及核心目录，不自动视为本地重写核心逻辑。
 - 常规同步不默认执行20万步模拟、穷举、1000次强杀、性能测量或整条 `nightly`，不主动触发或等待 Windows／Linux 全测；调用安装或验证包装脚本前核对其实际检查范围，避免间接启动长测。已有云端检查可异步运行，其结果不作为本地交付的默认阻塞。确需跨平台验收或正式发版时，按对应范围执行。
+
+## 常用命令与验证
+
+日常局部改动与常规同步（定向快验）：
+
+```bash
+npm run test:quick && npm run typecheck && npm run format:check
+```
+
+核心逻辑（`kernel/`、`protocol/`、`sim/`）与发版前完整／跨平台校验：
+
+```bash
+npm run test:sim         # 2 万步模拟
+npm test                 # 完整测试（含 20 万步模拟与有界穷举）
+npm run test:nightly     # 深度强杀、变异与性能测量
+npm run test:windows     # Windows 共用行为与原生进程检查
+bash scripts/install-smoke.sh
+```
 
 ## 怎么改
 
