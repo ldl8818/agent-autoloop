@@ -42,6 +42,8 @@
 
 ## 最近完成
 
+- 2026-11-30 18:46：Mac Mini 本地 main 合入卡兹克上游 v1.11.0（54bae76，68个提交），合并提交 d175aa7；14个冲突已解决，Codex 续接与标题、外部停止确认、飞书展示、卡片更正等定制保留。复查追溯改用上游 events 字段并兼容旧 timer_events（正式库12条）。test:quick 914通过0失败（27项 Windows 跳过），类型、格式与2万步模拟通过。未 push、未升级正式服务，MacBook Air 未操作。证据：~/.agent-autoloop/evidence/upstream-sync-20261130/。
+
 - 2026-11-18 21:46：Mac Mini 正式中台由55fa082切换为已验证的9bd9651，加载飞书包装c31ee1c。飞书恢复故障隔离、集中展示和 Codex 外部停止确认已部署。按试验期约定未保留恢复点。正式部署范围见 [AGENTS.md](AGENTS.md#本地-fork-维护)。
 
 - 2026-11-18 16:06：Mac Mini 在定时任务后的空档将正式 Autoloop 从 48b252d 切换到已推送的 55fa082，重启中台、业务执行池和维护执行池。已部署的续接隔离入口及飞书本机包装继续使用原配置。恢复切换前的启用与暂停状态，按试验期约定不保留恢复点。MacBook Air 未操作，真实飞书点击及新业务结果沿原自然验收项观察。证据：~/.agent-autoloop/evidence/upstream-activation-20261118/verification.json。
@@ -79,8 +81,6 @@
 - 2026-11-16 14:54，北京时间：Mac Mini 本地 main 合入上游 1b89219 的24个新提交（v1.9.0 后5个提交），合并提交 b21b1e6。协议冲突同时保留本地 Codex 原会话续接与上游失败摘要、撤规则后的复查通知；飞书标题／编号、待答卡片更正及 Solo to Team 撤下状态保留。43个变更文件独立审查无必须修复项；完整测试、深度检查各项和隔离安装至卸载验证完成，首次性能测量连接重置及成功复跑分别记录。本次仅合并本地源码，未 push、发版或升级正式服务；正式安装仍为9970e7e，MacBook Air 未操作。本任务临时材料已清理，历史待验事项保持。证据：~/.agent-autoloop/evidence/upstream-sync-20261116-1b89219/source-validation.json。
 
 - 2026-11-16 14:07，北京时间：按主人要求撤下 Solo to Team 维护流程，接入版源码与原接力记录完整保存在本地 feature/solo-to-team-integration（002d150）。main 的源码提交9970e7e移除维护插件、专属测试及现行文档入口，默认恢复上游飞书展示，保留标题／编号、Codex 续接和卡片更正。Mac Mini 已切换到9970e7e，12条集成规则与8个岗位退出，保留26条规则和17个 Agent；caipiao 恢复接收失败事件，proxy 恢复原受控运维路径，两者均与项目生成器核对。18张旧维护卡通过本人入口关闭，34份既有投递更新原消息，原业务问题未标成解决。原私有项目片段停放在 ~/.agent-autoloop/disabled-integrations/solo-to-team/，原60214条事实前缀、11份保护文件、其他102张卡片及保留规则的暂停状态通过；三执行池、双通道均取得启动后新心跳，doctor 退出0。旧程序、覆盖插件和本任务临时材料已核实归属后清理。原融合每日检查的 macOS 待验记录随集成版留在保留分支，不再作为 main 待办。云仓交付使用 main 和 feature/solo-to-team-integration 两条分支；未发版，未创建恢复点、发测试消息或重跑正式业务，MacBook Air 未操作。证据：~/.agent-autoloop/evidence/solo-to-team-withdrawal-20261116/。
-
-- 2026-11-15 22:52，北京时间：Mac Mini 完成本次临时合并工作区清理。会话通过原生迁移切回原目录后，旧工作区由 archive_worktree 归档，list_artifacts 读回 archived_worktree，归档标识为 01a1dfaf-de3f-7212-bc94-5ae929db2dfe；原生恢复键为 /Users/dylan/.codex/worktrees/autoloop-upstream-20261113/agent-autoloop。已核实旧目录及 Git 注册消失，临时分支 codex/upstream-sync-20261113 的全部提交已包含于 main 且未被其他工作区使用，随后普通删除并确认分支不存在。原目录保持 main、6a72220、工作树干净；本次仅同步此清理记录，未操作其他会话或正式安装，未提交推送。原清理待办已移出未完成任务。
 
 ## 最近验证
 
