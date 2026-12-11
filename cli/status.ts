@@ -147,11 +147,27 @@ export function runRows(state: any, runs: any[], { color, columns }: { color: bo
     out.push(
       `  ${dim(pad(ended[index], timeRoom))} ${dim(pad(`#${run.id}`, runRoom))} ${style(pad(label, lookRoom))} ${run.rule}`,
     );
+    // A stopped round keeps its events linked to it, so nothing dispatches them again: say so, or nobody knows work was dropped.
+    // One stopped because its rule is gone already says so, and the command would name a rule that no longer exists. A page
+    // of one rule's runs carries no rule list: what can't be told is offered as before.
+    const ruleKept = !state.lines || state.lines.some((line: any) => line.name === run.rule);
+    // A parallel rule's round is one matter's, and a run without it lands on another: the subject goes in the command.
+    const subjects = new Set<string>((run.events ?? []).map((event: any) => event.subject));
+    const [subject] = subjects;
+    const about = subjects.size === 1 && subject ? ` --subject ${shellWord(subject)}` : "";
+    const stranded =
+      run.state === "cancelled" && run.eventCount > 0 && ruleKept
+        ? `名下 ${run.eventCount} 条事件不会再派发，要再做：agent-autoloop run ${shellWord(run.rule)}${about}`
+        : null;
     const outcome = run.error || run.summary;
-    if (!outcome) return;
-    const look = run.error ? red : run.state === "nothing" ? dim : (text: string) => text;
+    if (!outcome && !stranded) return;
     const indent = " ".repeat(width(before));
-    for (const line of wrap(unlinked(outcome), room - indent.length, 2)) out.push(indent + look(line));
+    if (outcome) {
+      const look = run.error ? red : run.state === "nothing" ? dim : (text: string) => text;
+      for (const line of wrap(unlinked(outcome), room - indent.length, 2)) out.push(indent + look(line));
+    }
+    // Not cut short: what's left out of a command copied from here is a different command.
+    if (stranded) for (const line of wrap(stranded, room - indent.length)) out.push(indent + dim(line));
   });
   return out;
 }
@@ -194,7 +210,9 @@ export function render(state: any, { color, columns }: { color: boolean; columns
   const whereRoom = Math.max(0, ...presence.map((one) => width(one.where)));
   for (const one of presence) {
     const head = `  ${one.online ? green("●") : red("○")} ${pad(one.name, nameRoom)}  `;
-    const limited = one.limited ? `  ${yellow(`用量到上限，${when(one.limited.until)} 自动恢复`)}` : "";
+    const fallback = one.fallback && state.agents.find((agent: any) => agent.id === one.fallback)?.name;
+    const handed = fallback ? `，活先交给 ${fallback}` : "";
+    const limited = one.limited ? `  ${yellow(`用量到上限，${when(one.limited.until)} 自动恢复${handed}`)}` : "";
     if (one.online) say(head + dim(one.where) + limited);
     else
       say(

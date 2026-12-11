@@ -6,11 +6,19 @@ import { question } from "./input.ts";
 
 const retryKey = "delivery-retry";
 const retryInterval = 60_000;
-const acknowledgeWithin = 180_000;
+/** How long a returned change waits for its agent to take it up (read the result, re-deliver or push) before the owner hears. */
+const acknowledgeWithin = 30 * 60_000;
 type Label = { name: string };
 type Status = { state: string; description: string; created_at: string };
 type Timer = { key: string; about?: string; at?: string };
-type RetryState = { head: string; github: number; execution: number; checkAfter?: number };
+type RetryState = {
+  head: string;
+  github: number;
+  execution: number;
+  checkAfter?: number;
+  checkRerun?: DeliveryIO["checkRerun"];
+  askedAt?: number;
+};
 
 export const hasLabel = (issue: { labels: Label[] }, name: string) => issue.labels.some((label) => label.name === name);
 
@@ -23,29 +31,40 @@ export function unattendedFailure(labels: Label[], last: Status | undefined, now
   );
 }
 
-export function retryState(timers: Timer[]): RetryState | undefined {
+function retryState(timers: Timer[]): RetryState | undefined {
   const saved = timers.find((timer) => timer.key === retryKey)?.about;
   return saved ? JSON.parse(saved) : undefined;
 }
 
-function carried(timers: Timer[], head: string, checkRecovery?: DeliveryIO["checkRecovery"]) {
+type Kept = Pick<DeliveryIO, "checkRecovery" | "checkRerun" | "askedAt">;
+/**
+ * Takes up a handoff where its last round left it: when it was asked for, the check it restarted, and when it began. Returns
+ * the commit it was on. A round a timer wakes holds only the timer's event, so the ask's time comes from the round before.
+ */
+export function resumeHandoff(timers: Timer[], io: Kept) {
   const previous = retryState(timers);
-  const count = previous?.head === head ? previous : { head, github: 0, execution: 0 };
-  if (checkRecovery?.head === head) count.checkAfter = checkRecovery.after;
+  const head = previous?.head ?? "";
+  if (previous?.askedAt !== undefined) io.askedAt = previous.askedAt;
+  if (previous?.checkAfter !== undefined) io.checkRecovery = { head, after: previous.checkAfter };
+  if (previous?.checkRerun) io.checkRerun = previous.checkRerun;
+  return head;
+}
+
+function carried(timers: Timer[], head: string, kept: Kept = {}) {
+  const previous = retryState(timers);
+  const count: RetryState = previous?.head === head ? previous : { head, github: 0, execution: 0 };
+  if (kept.checkRecovery?.head === head) count.checkAfter = kept.checkRecovery.after;
+  if (kept.checkRerun?.head === head) count.checkRerun = kept.checkRerun;
+  if (kept.askedAt !== undefined) count.askedAt = kept.askedAt;
   return count;
 }
 
 /** A full check still going isn't a failed try: look again in a minute with the counts as they were. */
-export function waitHandoff(
-  timers: Timer[],
-  head: string,
-  now = Date.now(),
-  checkRecovery?: DeliveryIO["checkRecovery"],
-) {
+export function waitHandoff(timers: Timer[], head: string, now = Date.now(), kept?: Kept) {
   return {
     key: retryKey,
     at: new Date(now + retryInterval).toISOString(),
-    about: JSON.stringify(carried(timers, head, checkRecovery)),
+    about: JSON.stringify(carried(timers, head, kept)),
   };
 }
 
@@ -55,9 +74,9 @@ export function retryHandoff(
   hiccup: boolean,
   now = Date.now(),
   canReturn = true,
-  checkRecovery?: DeliveryIO["checkRecovery"],
+  kept?: Kept,
 ) {
-  const count = carried(timers, head, checkRecovery);
+  const count = carried(timers, head, kept);
   const kind = hiccup ? "github" : "execution";
   const limit = hiccup ? 60 : 5;
   count[kind] = Math.min(count[kind] + 1, limit);
@@ -76,11 +95,19 @@ const matter = (text: string) =>
     .replace(/[^a-z0-9._-]/g, "-")
     .slice(0, 64);
 
-export function tellReturn(program: string, repo: string, number: number, head: string, reason: string) {
+export function tellReturn(
+  program: string,
+  repo: string,
+  pr: { number: number; title: string },
+  head: string,
+  reason: string,
+) {
+  const { number, title } = pr;
   const key = matter(`${repo.split("/")[1]}.${number}.${head.slice(0, 12)}`);
   const url = `https://github.com/${repo}/pull/${number}`;
   const text = [...question({ number, title: "", body: reason, html_url: url }).text].slice(0, 300).join("");
-  runHook(program, { key, text: `上线流程停在 ${repo} 的第 ${number} 项改动。\n${text}\n${url}` }, 60_000);
+  const lead = `${repo} 的「${title}」被上线流程退回半小时了，交它的 Agent 一直没回来处理，需要你安排人接手。`;
+  runHook(program, { key, text: `${lead}\n退回原因：${text}\n${url}` }, 60_000);
 }
 
 export function tellQuestion(program: string, repo: string, issue: Parameters<typeof question>[0]) {

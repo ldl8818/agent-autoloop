@@ -63,9 +63,9 @@ test(
       },
     });
 
-    const until = async (predicate: () => boolean) => {
+    const until = async (predicate: () => boolean | Promise<boolean>) => {
       const deadline = Date.now() + 5000;
-      while (!predicate()) {
+      while (!(await predicate())) {
         assert.ok(Date.now() < deadline, "worker did not settle");
         await worker.tick();
         await new Promise((resolve) => setTimeout(resolve, 10));
@@ -79,17 +79,17 @@ test(
         return false;
       }
     });
-    const run = worker.entries()[0].run;
+    const run = (await worker.entries())[0].run;
     hub.cancel(run, clock);
     await until(
-      () =>
-        worker.entries().some((entry: any) => entry.unconfirmed !== undefined) ||
+      async () =>
+        (await worker.entries()).some((entry: any) => entry.unconfirmed !== undefined) ||
         hub.stateOf(clock).runs.some((entry: any) => entry.id === run && entry.state === "cancelled"),
     );
     assert.notEqual(hub.stateOf(clock).runs.find((entry: any) => entry.id === run)!.state, "cancelled");
     clock += 6 * 60_000;
     await worker.tick();
-    await until(() => worker.entries().some((entry: any) => entry.unconfirmed !== undefined));
+    await until(async () => (await worker.entries()).some((entry: any) => entry.unconfirmed !== undefined));
     hub.sweep(clock);
     assert.equal(hub.stateOf(clock).runs.find((entry: any) => entry.id === run)!.state, "unknown");
     hub.ingest("app", { id: "other", type: "other" }, clock);
@@ -103,7 +103,7 @@ test(
         .filter((line) => line === "business").length,
       1,
     );
-    assert.ok(!worker.entries().some((entry) => entry.run === run));
+    assert.ok(!(await worker.entries()).some((entry) => entry.run === run));
   },
 );
 
@@ -134,9 +134,9 @@ test(
         result: async (run, token, body) => hub.finish(run, token, body, clock),
       },
     });
-    const until = async (predicate: () => boolean) => {
+    const until = async (predicate: () => boolean | Promise<boolean>) => {
       const deadline = Date.now() + 5000;
-      while (!predicate()) {
+      while (!(await predicate())) {
         assert.ok(Date.now() < deadline, "worker did not settle");
         await worker.tick();
         await new Promise((resolve) => setTimeout(resolve, 10));
@@ -144,31 +144,31 @@ test(
     };
     hub.ingest("app", { id: "remote-timeout", type: "remote" }, clock);
     await until(
-      () =>
-        worker.entries().length > 0 &&
+      async () =>
+        (await worker.entries()).length > 0 &&
         readFileSync(calls, "utf8")
           .split("\n")
           .filter((line) => line === "business").length ===
           before + 1,
     );
-    const run = worker.entries()[0].run;
+    const run = (await worker.entries())[0].run;
     clock += 61_000;
     await until(
-      () =>
-        worker.entries().some((entry) => entry.unconfirmed !== undefined) ||
+      async () =>
+        (await worker.entries()).some((entry) => entry.unconfirmed !== undefined) ||
         hub.stateOf(clock).runs.find((entry) => entry.id === run)!.state !== "claimed",
     );
     assert.ok(
-      worker.entries().some((entry) => entry.unconfirmed !== undefined),
+      (await worker.entries()).some((entry) => entry.unconfirmed !== undefined),
       "unconfirmed timeout must retain its execution record",
     );
     clock += 6 * 60_000;
     await worker.tick();
-    await until(() => {
-      const entry = worker.entries().find((entry) => entry.run === run);
+    await until(async () => {
+      const entry = (await worker.entries()).find((entry) => entry.run === run);
       return !entry || entry.unconfirmed !== undefined;
     });
-    assert.ok(worker.entries().some((entry) => entry.run === run && entry.unconfirmed !== undefined));
+    assert.ok((await worker.entries()).some((entry) => entry.run === run && entry.unconfirmed !== undefined));
     hub.sweep(clock);
     assert.equal(hub.stateOf(clock).runs.find((entry) => entry.id === run)!.state, "unknown");
     writeFileSync(available, "ready");
