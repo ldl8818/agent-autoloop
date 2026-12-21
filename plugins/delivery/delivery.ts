@@ -231,8 +231,8 @@ export async function deliver(
   // only the final merge (and any re-sync if main moved in the meantime) takes the per-repo lock, which is released
   // before Ship tracking (waitLive) or while waiting on external approval (auto_merge).
   let round = 0;
-  let heldLock = false;
   if (io.checkRerun?.head !== head) io.checkRerun = { head, began: io.askedAt ?? io.now?.() ?? Date.now() };
+  const began = io.checkRerun.began;
   let prechecked: {
     head: string;
     base: string;
@@ -275,6 +275,7 @@ export async function deliver(
           if (!(await io.contains(head, pr.head.sha)))
             throw new DeliverySuperseded("同步后的分支不包含原来的提交，等待重新交付");
           head = pr.head.sha;
+          io.checkRerun = { head, began };
           await status(io, head, "delivery", "pending", "已同步 main，正在审查、检查和核实发布");
           // GitHub syncs with main as it is by then, which may be newer than what was read above: against the older one, those
           // commits would be reviewed as the branch's own.
@@ -300,7 +301,8 @@ export async function deliver(
           await ensureReady(pr);
         }
         reviewed = await io.review(pr, config, base);
-        exempt = !Array.isArray(reviewed) && "exempt" in reviewed ? reviewed.exempt : null;
+        // "" when the policy lets the change through without naming whose it is: still not reviewed.
+        exempt = !Array.isArray(reviewed) && "exempt" in reviewed ? (reviewed.exempt ?? "") : null;
         const findings = Array.isArray(reviewed) ? reviewed : [];
         const current = await io.api(`pulls/${number}`);
         if (current.merged_at) {
@@ -323,7 +325,7 @@ export async function deliver(
           return { summary: "审查清单已出，待负责人核实处理", findings, head };
         }
         if (labels(current).has("deliver-review")) {
-          if (!exempt) return reviewOnly(current);
+          if (exempt === null) return reviewOnly(current);
           // Asked for after this round let the change through without a review: the next round reviews it.
           pr = current;
           continue;
@@ -360,7 +362,7 @@ export async function deliver(
           }
           if (labels(pr).has("deliver-review")) {
             await stopAuto();
-            if (!exempt && !io.verifyReview) return reviewOnly(pr);
+            if (exempt === null && !io.verifyReview) return reviewOnly(pr);
             continue rounds;
           }
           if (state === "stalled") {
@@ -384,8 +386,7 @@ export async function deliver(
             // description put right), so the failed jobs run once more and that result decides. One that fails during
             // this handoff is the answer.
             const now = io.now?.() ?? Date.now();
-            if (io.checkRerun?.head !== head) io.checkRerun = { head, began: now };
-            const asked = io.checkRerun;
+            const asked = io.checkRerun!;
             const stale = await newestCheck(head, config, io);
             const shown = () => {
               // The poll's own limit is for a check that never ends, not for the moment a re-run takes to show.
@@ -424,7 +425,7 @@ export async function deliver(
           }
           if (state === "passed" || pr.auto_merge) {
             // Once this PR's own check is green, take the per-repo merge lock so only the final sync/merge serializes.
-            if (!inLock && io.withMergeLock && !pr.auto_merge && !heldLock) {
+            if (!inLock && io.withMergeLock && !pr.auto_merge) {
               prechecked = { head, base, reviewed, exempt, after, checkStartedAt };
               return "need_lock";
             }
@@ -442,7 +443,7 @@ export async function deliver(
                 await status(io, head, config.review.status, "failure", verified.blocked);
                 throw new DeliveryRefusal(verified.blocked, head);
               }
-              const recheckedExempt = !Array.isArray(verified) && "exempt" in verified ? verified.exempt : null;
+              const recheckedExempt = !Array.isArray(verified) && "exempt" in verified ? (verified.exempt ?? "") : null;
               if ((!Array.isArray(verified) && "changed" in verified) || recheckedExempt !== exempt) {
                 await stopAuto();
                 continue rounds;
@@ -463,11 +464,14 @@ export async function deliver(
                 await stopAuto();
                 continue rounds;
               }
-              const passed = exempt
-                ? `${exempt} 写的改动按策略免审`
-                : !Array.isArray(reviewed) && "docsOnly" in reviewed
-                  ? "只改内部文档，按策略免审"
-                  : "此提交审查通过";
+              const passed =
+                exempt !== null
+                  ? exempt
+                    ? `${exempt} 写的改动按策略免审`
+                    : "此提交按策略免审"
+                  : !Array.isArray(reviewed) && "docsOnly" in reviewed
+                    ? "只改内部文档，按策略免审"
+                    : "此提交审查通过";
               await status(io, head, config.review.status, "success", `${passed}，完整检查通过`);
               if (!merging) await io.report?.("merging", head);
               merging = true;
@@ -485,9 +489,9 @@ export async function deliver(
               pr = await io.api(`pulls/${number}`);
               if (pr.merged_at) return "done";
               if (!auto || !pr.auto_merge) throw new Error("尚未确认合并，稍后继续核实");
-              // Auto-merge is armed and waiting (e.g. external CODEOWNERS approval): release the merge lock so other PRs go on.
-              if (inLock) return "done";
             }
+            // Wait for approval outside the lock, even if someone else armed auto-merge while we were acquiring it.
+            if (inLock && pr.auto_merge) return "done";
           }
           try {
             await io.wait();
@@ -506,8 +510,7 @@ export async function deliver(
     return "done";
   };
   let stage = await runRounds(false);
-  if (stage === "need_lock" && io.withMergeLock) {
-    heldLock = true;
+  while (stage === "need_lock" && io.withMergeLock) {
     // Do not count the unlocked pre-check round against the 3-round sync budget inside the lock.
     round = Math.max(0, round - 1);
     stage = await io.withMergeLock(() => runRounds(true));

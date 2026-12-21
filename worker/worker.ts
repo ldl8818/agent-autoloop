@@ -42,6 +42,7 @@ const RESTORE_BATCH = 32;
 const TIDY_EVERY = 60 * 60_000;
 const WAIT = 50;
 const PAUSE = 30_000;
+const WINDOWS_VERIFY_EVERY = 30_000;
 const UNREACHABLE = 10 * 60_000;
 const TELL_TRIES = 5;
 /** Enough of a long output to find what's at either end of it, while it runs. */
@@ -82,6 +83,7 @@ export type WorkerOptions = {
   unreachable?: string[];
   wait?: number;
   now?: () => number;
+  inspectProcess?: typeof processCommand;
 };
 
 const entryFile = (dir: string) => path.join(dir, "entry.json");
@@ -118,17 +120,15 @@ const files = (entry: Entry) => ({
 const quoted = (word: string) => `'${word.replaceAll("'", `'\\''`)}'`;
 const marker = (entry: Entry) => `agent-autoloop-run:${entry.run}:${entry.attempt}:${entry.turn}`;
 
-/** Whether the run's process is still going: false when it is gone, null when we could not look. */
-async function alive(entry: Entry): Promise<boolean | null> {
-  if (!entry.pid) return false;
+/** Whether a PID exists, without starting another process. */
+function pidAliveFast(pid: number): boolean | null {
   try {
-    const command = await processCommand(entry.pid);
-    return command.includes(marker(entry));
+    process.kill(pid, 0);
+    return true;
   } catch (error) {
-    // A process that is gone makes ps exit with status 1; anything else (EPERM, EACCES, a spawn
-    // failure) means we could not look, which is not the same as it being gone.
-    const status = (error as { code?: unknown }).code;
-    if (process.platform !== "win32" && status === 1) return false;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
     return null;
   }
 }
@@ -144,7 +144,6 @@ function signal(entry: Entry, name: NodeJS.Signals, child?: ChildProcess) {
 async function groupAlive(entry: Entry): Promise<boolean | null> {
   // The wrapper can die before a child; zombies have already stopped and only their parent can reap them.
   if (!entry.pid) return false;
-  if (process.platform === "win32") return alive(entry);
   try {
     return execFileSync("ps", ["-ax", "-o", "pgid=", "-o", "stat="], { encoding: "utf8" })
       .trim()
@@ -189,6 +188,7 @@ export function createWorker({
   unreachable,
   wait = WAIT,
   now = Date.now,
+  inspectProcess = processCommand,
 }: WorkerOptions) {
   let claim = randomUUID();
   let unreachableSince: number | null = null;
@@ -201,10 +201,51 @@ export function createWorker({
   let cleaning: Promise<void> | undefined;
   const active = new Map<string, Entry>();
   const supervisors = new Map<string, ChildProcess>();
+  const verified = new Map<string, { pid: number; marker: string; at: number }>();
   const supervisor = (entry: Entry) => {
     const child = supervisors.get(entry.dir);
     return child?.pid === entry.pid ? child : undefined;
   };
+
+  /** Whether the run's process is still going: false when it is gone, null when we could not look. */
+  async function alive(entry: Entry, beforeSignal = false): Promise<boolean | null> {
+    if (!entry.pid) return false;
+    const mark = marker(entry);
+    const windows = process.platform === "win32";
+    if (windows) {
+      // A supervisor started here already has a process handle and an exit watcher.
+      const child = supervisor(entry);
+      if (child) return child.exitCode === null && child.signalCode === null;
+      const exists = pidAliveFast(entry.pid);
+      const previous = verified.get(entry.dir);
+      const moment = now();
+      if (
+        !beforeSignal &&
+        exists === true &&
+        previous?.pid === entry.pid &&
+        previous.marker === mark &&
+        moment >= previous.at &&
+        moment - previous.at < WINDOWS_VERIFY_EVERY
+      ) {
+        return true;
+      }
+      verified.delete(entry.dir);
+      if (exists === false) return false;
+    }
+    try {
+      const command = await inspectProcess(entry.pid);
+      if (!windows) return command.includes(mark);
+      // The Windows supervisor gets the marker as its last argument. Match the whole argument.
+      const line = command.trimEnd();
+      if (!line.endsWith(` ${mark}`) && !line.endsWith(` "${mark}"`)) return false;
+      verified.set(entry.dir, { pid: entry.pid, marker: mark, at: now() });
+      return true;
+    } catch (error) {
+      // A process that is gone makes ps exit with status 1; other failures mean we could not look.
+      if (!windows && (error as { code?: unknown }).code === 1) return false;
+      return null;
+    }
+  }
   const unreadable = new Set<string>();
   const said = new Set<string>();
   /** Trouble that lasts comes round every second, and once in the log will do. */
@@ -251,6 +292,7 @@ export function createWorker({
   async function restore() {
     const dirs = await folders();
     active.clear();
+    verified.clear();
     unreadable.clear();
     // Bound disk concurrency so recovery leaves the hub free to serve requests.
     for (let offset = 0; offset < dirs.length; offset += RESTORE_BATCH) {
@@ -268,6 +310,7 @@ export function createWorker({
   /** Starts a turn of the agent: a process that outlives this one, leaving its output and exit code in files. */
   function launch(entry: Entry, adapter: Adapter, prompt: string, cancelling = false) {
     supervisors.delete(entry.dir);
+    verified.delete(entry.dir);
     entry.turn += 1;
     entry.launchedAt = now();
     entry.usageBaseline = entry.resume ? loadUsage(entry.job.agent.use, entry.resume) : undefined;
@@ -421,13 +464,14 @@ export function createWorker({
     }
   }
 
-  function discardReceipt(entry: Entry, adapter: Adapter, problem: string) {
+  function discardReceipt(entry: Entry, adapter: Adapter, problem: string, limitedUntil?: string) {
     const original = { ...entry, turn: entry.turn - entry.repairs };
     const reading = read(original, adapter, 0);
     const { result } = resultFrom(readMessage(reading.text ?? ""), {
       session: reading.session ?? (adapter.link ? entry.session : undefined),
       usage: entry.usage,
     });
+    if (result.outcome === "failed" && dateTime(limitedUntil)) result.limitedUntil = limitedUntil;
     const notice: Notice = {
       title: `「${entry.job.rule.name}」的回执读不懂`,
       text: `这一轮按第一行算结束了，但它要中台做的事没有生效（${problem}）。原文在 ${files(original).out}，留 ${KEEP_DAYS} 天。`,
@@ -446,8 +490,8 @@ export function createWorker({
 
   /** A turn has ended. What it said is a result, or a reason to ask it again without redoing anything. */
   function conclude(entry: Entry, adapter: Adapter, code: number | null, unseen = false) {
-    // One ended because its turn was over but it wouldn't exit said what it had to say first.
-    const seen = read(entry, adapter, entry.finishedAt ? 0 : code);
+    // Ignore the exit code only when we stopped a finished turn. It can still fail on its own during the grace period.
+    const seen = read(entry, adapter, entry.why === "finished" ? 0 : code);
     entry.usage = addUsage(addUsage(entry.usage, seen.usage), sessionRise(entry, seen));
     const session = seen.session ?? (entry.turn > 0 ? madeUp(entry, adapter, seen) : undefined);
     if (seen.session) entry.session = seen.session;
@@ -475,7 +519,7 @@ export function createWorker({
     }
     if (seen.error !== undefined || !seen.text?.trim()) {
       const error = seen.error || "没留下结果";
-      if (entry.repairs) return discardReceipt(entry, adapter, error);
+      if (entry.repairs) return discardReceipt(entry, adapter, error, seen.limitedUntil);
       // The conversation may not be there to go on in, or something else has it open: this go carries on in a new one.
       // Not once the turn has started: a new one would do its work again. The hub tries again later, in this one.
       // Out of quota, a new one would fail the same way.
@@ -495,9 +539,13 @@ export function createWorker({
       const limited = dateTime(seen.limitedUntil) && { limitedUntil: seen.limitedUntil };
       return endWith(entry, { outcome: "failed", error: fit(error, 500), ...limited, ...known, ...usage });
     }
-    const { result, problem } = resultFrom(readMessage(seen.text), { session, usage: entry.usage });
-    if (entry.repairs && !problem && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
-    if (!problem) return endWith(entry, result);
+    const message = readMessage(seen.text);
+    const { result, problem } = resultFrom(message, { session, usage: entry.usage });
+    if (!problem) {
+      if (entry.repairs && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
+      if (entry.repairs && !message.receipt) return discardReceipt(entry, adapter, "重写时没有附上回执");
+      return endWith(entry, result);
+    }
     // Its work is done and only the receipt is wrong: it writes the receipt again, and does nothing again.
     if (entry.repairs < REPAIRS && seen.session) {
       log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
@@ -550,8 +598,8 @@ export function createWorker({
     const exitCode = () => (existsSync(exit) ? Number(readFileSync(exit, "utf8").trim()) : null);
     const child = supervisor(entry);
     if (entry.stopping !== undefined) {
-      const going = await groupAlive(entry);
       const overdue = now() - entry.stopping > STOP_GRACE;
+      const going = process.platform === "win32" ? await alive(entry, overdue) : await groupAlive(entry);
       if (going === true) {
         if (overdue) signal(entry, "SIGKILL", child);
         return;
@@ -575,8 +623,7 @@ export function createWorker({
     }
     if (existsSync(exit)) return conclude(entry, adapter, exitCode());
     // The shell can publish its exit between the first file check and ps returning.
-    // A Windows supervisor started here already has a process handle and an exit watcher.
-    const looking = child ? child.exitCode === null && child.signalCode === null : await alive(entry);
+    const looking = await alive(entry);
     if (looking === false) return conclude(entry, adapter, exitCode());
     // Unable to look, the run counts as still going, so its timeout and its finished turn still end it.
     if (looking === null && !blind) log(`couldn't inspect processes; runs count as going until they end or time out`);
@@ -617,7 +664,7 @@ export function createWorker({
     entry.why = why;
     save(entry);
     const child = supervisor(entry);
-    if (child || process.platform !== "win32" || (await alive(entry)) === true) signal(entry, "SIGTERM", child);
+    if (child || process.platform !== "win32" || (await alive(entry, true)) === true) signal(entry, "SIGTERM", child);
     log(`run ${entry.run}: stopping (${why})`);
   }
 
@@ -626,10 +673,15 @@ export function createWorker({
     if (!entry.result) return;
     try {
       const answer = await hub.result(entry.run, entry.token, entry.result);
-      for (const item of answer?.rejected ?? []) log(`run ${entry.run}: not applied: ${JSON.stringify(item)}`);
+      // The hub always says what it didn't apply; a 200 without that came from something in front of it, so send again.
+      // Sending again is safe: the hub gives the same execution's same result the same answer.
+      if (!Array.isArray(answer?.rejected)) {
+        return log(`run ${entry.run}: couldn't hand in the result: the hub's answer didn't confirm it`);
+      }
+      for (const item of answer.rejected) log(`run ${entry.run}: not applied: ${JSON.stringify(item)}`);
       log(`run ${entry.run}: ${entry.result.outcome}`);
     } catch (error) {
-      if (!(error instanceof HubError) || error.status >= 500) {
+      if (!(error instanceof HubError) || error.status < 400 || error.status >= 500) {
         return log(`run ${entry.run}: couldn't hand in the result: ${error}`);
       }
       log(`run ${entry.run}: the hub refused its result (${error.status}: ${error.message}); dropped`);
@@ -641,6 +693,7 @@ export function createWorker({
     }
     active.delete(entry.dir);
     supervisors.delete(entry.dir);
+    verified.delete(entry.dir);
   }
 
   /** Nothing else can tell the owner when the hub is what's gone. */

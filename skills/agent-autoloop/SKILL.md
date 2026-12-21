@@ -27,6 +27,8 @@ Codex 的桌面会话占用与忙碌后的自动接续见[原会话续接](../..
 
 改 `rules.json`，运行 `agent-autoloop check`。几秒内生效；写错了旧规则继续跑，并推一张卡片说错在哪。`agent-autoloop rules explain [文件]` 列出规则生效的样子和下次定时，`agent-autoloop emit <类型> --dry-run` 预演一条事件会派给谁，两个都只看本机文件（`rules explain` 不写文件时看 `rules.json`），不连接中台。尚未领取的任务在领活时一起更新 Agent、目录和权限；已领取任务的 Job 配置与接单程序保留到这次执行结束。
 
+用户还没配规则、刚接手一个项目，或问“这个项目哪些事适合交给 Agent”时，先替他看项目再配：读项目自己写下的约定（`AGENTS.md`、`CLAUDE.md`、`CONTRIBUTING.md`、`package.json` 的脚本、CI 配置，有 `docs/decisions.md`、`docs/declined.md` 也读），用 `agent-autoloop rules explain` 对照已有规则找缺口，列三到五条候选给他挑。每条写清什么事件触发、交给哪个 Agent、在哪个目录、照什么做，以及依据出自哪份文件的哪一处；能套 `examples/recipes/` 的先说套哪个。只读项目里本来就有的文件和他点名的资料，读不了就停下问；仓库的要求不等于他本人的习惯，没写下来的不要猜成他的偏好。他挑了再写进 `rules.json`，用 `agent-autoloop check` 校验。
+
 每条规则回答五个问题：什么事件（`when`），交给谁（`to`），在哪（`cwd`），照什么做（`skill`、`prompt`），要不要告诉用户（`tell`，默认只在有卡片时）。
 
 ```json
@@ -106,7 +108,7 @@ Claude 主任务要委托 Codex 操作网页时，从 `examples/recipes/browser-
 
 配置在两处：`rules.json` 的 `channels` 登记（`answerers` 是谁能回答，没写时通道里谁都能回答，`doctor` 会提醒），`config.json` 的 `channels` 写密钥和选项。`agent-autoloop key new channel <名字>` 拿密钥（先问用户）。改了 `config.json` 要 `agent-autoloop service install` 重启。默认每张卡片发到所有通道；某条规则的卡片只想发到某几个通道，在这条规则里写 `"channels": ["feishu"]`；通道多了，`tell`、中台自己的告警这些不属于哪条规则的卡片会每个通道各发一遍，在 `rules.json` 顶层写 `"defaultChannels": ["feishu"]`，自己没写 `channels` 的都只发那几个。
 
-**桌面通知**：新装的中台默认开着（`plugins/desktop/channel.ts`），两处各有一个 `desktop`。卡片第一次发送时，macOS 用 `osascript`、Linux 用 `notify-send`、Windows 用 PowerShell 系统托盘通知弹一条通知，标题为“Agent 问你一个问题”，正文是卡片标题、“来源：<规则名>”（卡片带规则且标题不是规则名时）和“运行 agent-autoloop status 查看”，不能在通知上回答。没有图形会话时安静跳过，问题仍在；通知命令失败时报告失败，不会让中台退出。接了别的通道可以留着它；不想要就把两处的 `desktop` 都删掉，再重启。以前装的中台不会自动加上它。
+**桌面通知**：新装的中台默认开着（`plugins/desktop/channel.ts`），两处各有一个 `desktop`。卡片第一次发送时，macOS 用 `osascript`、Linux 用 `notify-send`、Windows 用 PowerShell 系统托盘通知弹一条通知，标题看卡片要不要你回答：提问是“Agent 问你一个问题”，只是告诉你的通知卡片是“Agent 告诉你一件事”；正文是卡片标题、“来源：<规则名>”（卡片带规则且标题不是规则名时）和“运行 agent-autoloop status 查看”，不能在通知上回答。没有图形会话时安静跳过，问题仍在；通知命令失败时报告失败，不会让中台退出。接了别的通道可以留着它；不想要就把两处的 `desktop` 都删掉，再重启。以前装的中台不会自动加上它。
 
 **飞书**：用官方的 `lark-cli`。`npm i -g @larksuite/cli`，`lark-cli config init --new` 建一个应用（用户扫码），在开发者后台给应用开机器人能力，并订阅卡片回传交互（长连接）。然后：
 
@@ -213,7 +215,7 @@ gh api repos/owner/app/statuses/<完整提交编号> -f context=delivery-agent/<
 }
 ```
 
-轮询无需配置新的 Webhook 或密钥，事件编号由标签记录与 PR 提交组成，重复读取不会重新派发；也可以直接接现有 GitHub 来源。事项按 `owner/repo#编号` 分开，`parallel` 控制并发。打 `deliver` 进入流程；同时打 `deliver-review` 只审查，在等待检查期间加上也会阻止合并；退回时流程给改动打上 `deliver-attended`，表示等交付的 Agent 接手：盯着的 Agent 读到结果、重新交付或推了新提交都算接手；退回半小时仍无人接手才通知负责人。审查器只输出高/中/低风险清单：负责人逐条写明高/中风险的“处理：”（修法或不改理由）后，全部明确不改的可在原提交直接放行，声称已修的须推新提交（发现全在内部文档时只删文档的推送也算修复，其余仍须新代码提交）；普通路径一轮定案，高风险路径改了代码时在同一会话做一次轻量复核后即不再审第三轮。普通 issue 打 `ask-owner` 会变成一张问题卡片，回答后去掉标签；不替你在 GitHub 发评论。
+轮询无需配置新的 Webhook 或密钥，事件编号由标签记录与 PR 提交组成，重复读取不会重新派发；也可以直接接现有 GitHub 来源。事项按 `owner/repo#编号` 分开（超过 100 字时仓库部分截短并接上校验码，编号保持完整），`parallel` 控制并发。打 `deliver` 进入流程；同时打 `deliver-review` 只审查，在等待检查期间加上也会阻止合并；审查退回时当轮通知负责人；PR 带着 `deliver-attended`（表示有人盯着）时只写进结果，不另发通知。审查器只输出高/中/低风险清单：负责人逐条写明高/中风险的“处理：”（修法或不改理由）后，全部明确不改的可在原提交直接放行，声称已修的须推新提交（以“接受”开头、又说已修、已改、已补或修好的也算声称已修；发现全在内部文档时只删文档的推送也算修复，其余仍须新代码提交）；普通路径一轮定案，高风险路径改了代码时在同一会话做一次轻量复核后即不再审第三轮。普通 issue 打 `ask-owner` 会变成一张问题卡片，回答后去掉标签；不替你在 GitHub 发评论。
 
 合并后发布失败时，修复发布后重新跟进原 PR 的 Ship 和健康检查。
 
@@ -222,9 +224,9 @@ gh api repos/owner/app/statuses/<完整提交编号> -f context=delivery-agent/<
 - `--auto-merge` 在完整检查和审查都通过后，为当前提交开启 GitHub 的 squash 自动合并。项目设置中的管理员合并名单仍走现有管理员权限。
 - `--toolkit owner/name` 在合并前核对项目装入的 `ops/delivery/` 与该工具仓库 main 一致。工具仓库自己使用源码。
 - `--progress-command /绝对路径/程序` 从标准输入收一条阶段快照，包括 `repo`、`number`、`head`、`phase`、`at`，已知时带 `merge`、`ship`、`detail`。展示失败不影响 GitHub 回执。
-- `--notify-command /绝对路径/程序` 从标准输入收 `{ "key": "…", "text": "…" }`。程序用 `key` 去重，在成功接收后返回零。这个模式把无人等的退回和 `ask-owner` 转告交给该程序，并用中台复查每分钟重试暂时的 GitHub 或执行错误。
+- `--notify-command /绝对路径/程序` 从标准输入收 `{ "key": "…", "text": "…" }`。程序用 `key` 去重，在成功接收后返回零。这个模式下退回时流程给改动打上 `deliver-attended`，表示等交付的 Agent 接手：盯着的 Agent 读到结果、重新交付或推了新提交都算接手；退回半小时仍无人接手才把退回交给该程序通知负责人。`ask-owner` 也交给该程序转告；这个模式用中台复查每分钟重试暂时的 GitHub 或执行错误。
 
-对应的轮询命令用 `poll.ts --dispatch owner/app owner/another`。规则按 `delivery.owner.app.pr`、`delivery.owner.app.issue` 和 `delivery.owner.app.unacknowledged` 路由给固定的仓库，其中最后一种在退回半小时仍无人接手时触发。同组设置 `parallel` 控制总体并发，每个项目规则可按需设置 `maxActive`（如 1 到 3）；同仓库多个 PR 的审查、首次检查和发布跟踪会并行执行，只有最终同步与合并阶段按仓库串行加锁。
+对应的轮询命令用 `poll.ts --dispatch owner/app owner/another`，每轮最多交回 100 个事件：超过时各仓库轮流出，前面的仓库积压再多也挡不住后面的；同一仓库先交最早的，其余等前面的处理掉再进来。规则按 `delivery.owner.app.pr`、`delivery.owner.app.issue` 和 `delivery.owner.app.unacknowledged` 路由给固定的仓库，其中最后一种在退回半小时仍无人接手时触发。中间的 `owner.app` 是小写的仓库全名；哪种事件的类型会超过协议的 64 个字符，就只把这种事件里的这一段截短，末尾接 `-` 和整段 SHA-256 的前 8 位，让类型正好 64 个字符（全名超过 40 个字符时 `unacknowledged` 先截短，超过 49、52 个字符时 `issue`、`pr` 也截短）。放得下的照原样。同组设置 `parallel` 控制总体并发，每个项目规则可按需设置 `maxActive`（如 1 到 3）；同仓库多个 PR 的审查、首次检查和发布跟踪会并行执行，只有最终同步与合并阶段按仓库串行加锁。
 
 中台停机时，可以在原接单机器上先确认同一项目的交付已停稳，再用可信安装目录的 `node plugins/delivery/run.ts owner/app --pr 123` 加原规则中的审查和合并参数，处理已打 `deliver` 的 PR。它直接读 GitHub 当前状态并使用相同检查。中台不可达时省略通知和看板命令。手动交付期间保持自动派单暂停，完毕后再恢复接单。
 
@@ -237,7 +239,7 @@ gh api repos/owner/app/statuses/<完整提交编号> -f context=delivery-agent/<
   run: ./项目已有的发布命令
 ```
 
-健康接口返回的版本必须能提取到 Git 提交，并且业务字段满足 `require`。普通运行只允许 HTTPS；`--test-local-health` 和 Action 的 `test-local-health: 'true'` 仅用于明确的本机测试，额外允许 `http://127.0.0.1`。这不让 GitHub 托管 runner 访问你的电脑。
+健康接口返回的版本必须能提取到 Git 提交，并且业务字段满足 `require`：每一项和接口返回的同名字段完全相等，值只能是字符串、数字、布尔或 `null`，写成对象或数组时设置读不进来。普通运行只允许 HTTPS；`--test-local-health` 和 Action 的 `test-local-health: 'true'` 仅用于明确的本机测试，额外允许 `http://127.0.0.1`。这不让 GitHub 托管 runner 访问你的电脑。
 
 ## MCP 与密钥撤销
 

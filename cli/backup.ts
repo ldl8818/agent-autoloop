@@ -31,10 +31,11 @@ function removeWritten(target: string, existed: boolean) {
   for (const name of names) rmSync(path.join(target, name), { force: true });
 }
 
-/** Writes a backup folder nothing exists in yet: the database first, then whichever of the files are there. */
+/** Writes the database and its key to an empty folder, along with whichever optional files are there. */
 export async function backup(home: string, target: string) {
   const database = path.join(home, DB);
   if (!existsSync(database)) throw new Error("还没装好：先运行 agent-autoloop init");
+  if (!existsSync(path.join(home, KEY))) throw new Error(`缺 ${KEY}，无法备份。请先找回与 ${DB} 配套的原密钥。`);
   const existed = existsSync(target);
   if (existed && readdirSync(target).length) throw new Error(`备份目录不是空的：${target}`);
   try {
@@ -43,7 +44,8 @@ export async function backup(home: string, target: string) {
     const files = [DB];
     for (const name of FILES) {
       const from = path.join(home, name);
-      if (!existsSync(from)) continue;
+      // The key could have disappeared while the database was being copied. Its copy must still succeed.
+      if (name !== KEY && !existsSync(from)) continue;
       copyFileSync(from, path.join(target, name));
       chmodSync(path.join(target, name), 0o600);
       files.push(name);
@@ -126,6 +128,7 @@ export async function restore(home: string, source: string) {
   // backup doesn't have stays as it is.
   const replaced = [DB, `${DB}-wal`, `${DB}-shm`, ...FILES.filter((name) => existsSync(path.join(staged, name)))];
   mkdirSync(safety, { mode: 0o700 });
+  const installed: string[] = [];
   try {
     for (const name of replaced) {
       const from = path.join(home, name);
@@ -133,15 +136,14 @@ export async function restore(home: string, source: string) {
     }
     for (const name of replaced) {
       const from = path.join(staged, name);
-      if (existsSync(from)) renameSync(from, path.join(home, name));
+      if (!existsSync(from)) continue;
+      renameSync(from, path.join(home, name));
+      installed.push(name);
     }
   } catch (error) {
-    // Half a restore is worse than none: everything goes back as it was, the WAL with its database. This covers the moves
-    // out of the home too, which used to sit outside the rollback.
-    for (const name of readdirSync(safety)) {
-      rmSync(path.join(home, name), { force: true });
-      renameSync(path.join(safety, name), path.join(home, name));
-    }
+    // A file just installed may have no counterpart in safety, especially in an empty home.
+    for (const name of installed) rmSync(path.join(home, name), { force: true });
+    for (const name of readdirSync(safety)) renameSync(path.join(safety, name), path.join(home, name));
     rmSync(safety, { recursive: true, force: true });
     throw error;
   } finally {

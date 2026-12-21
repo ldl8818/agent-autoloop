@@ -2,20 +2,22 @@
 // or piles up its moments and fires them all on resume; a resume after the hub slept through the pause runs a moment that
 // fell in it; a pause with an end doesn't end, or its end fires what was skipped; a paused event rule still takes the
 // event, or loses the record that it skipped it; another rule matching the same event is held back too; a run queued
-// before the pause, or an answer that came during it, is handed out while paused or lost; a pause is forgotten when the
+// before the pause, or an answer that came during it, is handed out while paused or lost; a recheck that comes due while
+// its rule is paused is handed out or lost; a pause is forgotten when the
 // projection is rebuilt from the log; running now doesn't go through the queue, isn't marked as the owner's, waits out a
 // retry backoff, runs a paused rule, or takes a subject no event could carry; an unknown rule is accepted; pausing again
 // with nothing new adds a fact or restarts the pause's clock. A resume doesn't say which pause it lifted; a replay hands
 // the rule anything but the events its pause skipped as they came, hands one over twice, goes ahead while the rule is
 // still paused, changes the event's own record, keeps it from another rule its pause also skipped it for, or leaves no
 // trace in the run's story that it was a replay. Past its end, a pause no tick has lifted yet still shows the rule as
-// paused.
+// paused. A paused rule taken out of the rules file can still have its pause lifted, and coming back doesn't restore it.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { at, setup } from "./helpers.ts";
 
 setup("pause");
-const { execute, getView, tick, ingest, claimNext, heartbeat, finish, stateOf, logAfter, db, why } =
+const { execute, getView, tick, ingest, claimNext, heartbeat, finish, stateOf, logAfter, db, why, parseRules } =
   await import("./hub.ts");
 const { rebuild } = await import("../kernel/store.ts");
 const { eventOutcome } = await import("../kernel/query.ts");
@@ -133,6 +135,36 @@ test("work queued before a pause, or an answer during one, waits for the resume"
   assert.equal(claim("w1", at(10))!.context.answers.length, 1);
 });
 
+test("a recheck that comes due while its rule is paused waits for the resume", () => {
+  clean();
+  heartbeat("w1", [], at(0));
+  ingest("app", { id: "paused-recheck", type: "feedback.new", subject: "#recheck" }, at(0));
+  const first = claim("w1", at(1))!;
+  finish(
+    first.run,
+    first.token,
+    {
+      outcome: "done",
+      summary: "等复查",
+      later: [{ key: "verify", at: new Date(at(100)).toISOString(), about: "核对结果" }],
+    },
+    at(2),
+  );
+  pause("意见", { reason: "先停" }, at(3));
+  tick(at(101));
+  const waiting = runsOf("意见").find((run) => run.state === "queued");
+  assert.ok(waiting, "the due recheck has a queued round");
+  assert.equal(claim("w1", at(102)), null, "the queued round isn't handed out while paused");
+  assert.equal(runsOf("意见").find((run) => run.id === waiting.id)!.state, "queued", "and isn't lost");
+  resume("意见", at(103));
+  const job = claim("w1", at(104))!;
+  assert.equal(job.run, waiting.id);
+  assert.deepEqual(
+    job.context.timers.map((timer: { key: string; about: string }) => [timer.key, timer.about]),
+    [["verify", "核对结果"]],
+  );
+});
+
 test("running now queues one run through the usual path, marked as the owner's", () => {
   clean();
   heartbeat("w1", [], at(0));
@@ -243,6 +275,38 @@ test("pausing again with nothing new adds no fact and keeps when it started", ()
   assert.deepEqual([moved.changed, moved.paused.reason, moved.paused.since], [true, "还在修", first.paused.since]);
   assert.equal(resume("意见", at(4)).changed, true);
   assert.equal(resume("意见", at(5)).changed, false, "lifting twice changes nothing");
+});
+
+test("a paused rule taken out of the rules file can still have its pause lifted", () => {
+  clean();
+  const original = readFileSync(new URL("./rules.fixture.json", import.meta.url), "utf8");
+  const without = JSON.parse(original);
+  without.rules = without.rules.filter((rule: { name: string }) => rule.name !== "意见");
+  const paused = pause("意见", { reason: "先停" }, at(1));
+  try {
+    execute("rules", [parseRules(JSON.stringify(without))], at(2));
+    assert.equal(
+      stateOf(at(3)).pauses.find((entry: any) => entry.name === "意见")?.reason,
+      "先停",
+      "the pause stays on record after its rule leaves the file",
+    );
+    assert.equal(
+      stateOf(at(3)).lines.some((entry: any) => entry.name === "意见"),
+      false,
+    );
+    const lifted = resume("意见", at(4));
+    assert.deepEqual(
+      [lifted.changed, lifted.rule, lifted.paused.reason, lifted.paused.since],
+      [true, "意见", "先停", paused.paused.since],
+    );
+    assert.equal(
+      stateOf(at(5)).pauses.some((entry: any) => entry.name === "意见"),
+      false,
+    );
+  } finally {
+    execute("rules", [parseRules(original)], at(6));
+  }
+  assert.equal(line("意见", at(7)).paused, null, "putting the rule back doesn't bring the lifted pause back");
 });
 
 // Last: a rebuild replays the whole log, including what the fixture resets above only cleared from the projection.

@@ -1,7 +1,17 @@
 // The command line: what a person, or their Agent, types.
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, hostname } from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -351,12 +361,14 @@ async function agentsToUse(named: Flags, worker: string) {
     if (!words?.length) return fail(`--command 里有没配对的引号：${command}`);
     // Found now, or every run of every rule fails later with the install long said to be done.
     const [first] = words;
-    const there = /[\\/]/.test(first)
-      ? existsSync(path.resolve(first))
+    const pathLike = /[\\/]/.test(first);
+    const program = pathLike ? path.resolve(first) : first;
+    const there = pathLike
+      ? existsSync(program)
       : // Where the rule will look, not where a built-in Agent may also look: a rule's command runs in a login shell.
         /^[\w.+@-]+$/.test(first) && Boolean(onPath(first));
     if (!there) return fail(`找不到 ${first}：先装好它，或者在 --command 里写它的完整路径。`);
-    agents.agent = { name: "Agent", worker, use: "command", command: words };
+    agents.agent = { name: "Agent", worker, use: "command", command: [program, ...words.slice(1)] };
     return agents;
   }
   const wanted = text(named.agent);
@@ -471,7 +483,15 @@ async function join(args: string[]) {
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-type Card = { id: number; kind: string; title: string; text: string; options: string[]; recommend: number | null };
+type Card = {
+  id: number;
+  rule: string;
+  kind: string;
+  title: string;
+  text: string;
+  options: string[];
+  recommend: number | null;
+};
 
 function showCard(card: Card) {
   console.log(`\n【${card.kind === "ask" ? "等你决定" : "要你留意"}】#${card.id} ${card.title}`);
@@ -501,10 +521,14 @@ async function tryIt() {
   // A hub that can't be reached is said just below, when the event doesn't go through.
   const before = await owner.state().catch(() => ({ runs: [] }));
   const attempts = attemptsOf(before.runs);
-  await client(config.source.key, config)
+  const { routed, paused } = await client(config.source.key, config)
     .event({ id: `try-${stamp}`, type: "try.start", subject: `#${stamp}` })
     .catch((error) => fail(plainly(error)));
-  const retrying = waitingRetry(before.runs);
+  if (!routed.length) {
+    if (paused?.length) return fail(`试跑规则暂停中：${paused.join("、")}。恢复后再试。`);
+    return fail("没有规则接 try.start 事件。检查试跑规则后再试。");
+  }
+  const retrying = waitingRetry(before.runs, routed);
   if (retrying) {
     const clock = { timeZone: before.timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" } as const;
     const time = new Date(retrying.notBefore).toLocaleString("zh-CN", clock);
@@ -514,12 +538,12 @@ async function tryIt() {
   for (let i = 0; i < 300; i++) {
     await sleep(1000);
     const state = await owner.state();
-    const failed = newFailure(state.runs, attempts);
+    const failed = newFailure(state.runs, attempts, routed);
     if (failed) return fail(`Agent 没跑成：${failed.error}\n运行 agent-autoloop doctor 看看。`);
     if (asked === null) {
       // An agent asking the same thing again lands on the card already open, so this may be from before: it's the one.
       const card: Card | undefined = state.cards.find(
-        (open: Card) => open.kind === "ask" && open.title.startsWith("试跑"),
+        (open: Card) => routed.includes(open.rule) && open.kind === "ask" && open.title.startsWith("试跑"),
       );
       if (!card) continue;
       asked = card.id;
@@ -558,7 +582,7 @@ async function status(named: Flags) {
 async function runs(args: string[]) {
   const { named, rest } = flags(args);
   if (rest.length > 1 || named.before === true) return fail(RUNS_USAGE);
-  const before = named.before === undefined ? undefined : runOf(named.before, RUNS_USAGE);
+  const before = named.before === undefined ? undefined : positiveInteger(named.before, RUNS_USAGE);
   const owner = ownerClient();
   const { readRuns, runsText } = await import("./runs.ts");
   const found = await readRuns(owner, rest[0], before);
@@ -570,7 +594,7 @@ async function runs(args: string[]) {
 async function wakeups(args: string[]) {
   const { named, rest } = flags(args);
   if (rest.length > 1 || named.limit === true) return fail(TAKES.wakeups.usage);
-  const limit = named.limit === undefined ? 100 : runOf(named.limit, TAKES.wakeups.usage);
+  const limit = named.limit === undefined ? 100 : positiveInteger(named.limit, TAKES.wakeups.usage);
   const { wakeupReport, wakeupText } = await import("./wakeups.ts");
   const report = await wakeupReport(ownerClient(), rest[0], limit);
   console.log(named.json ? JSON.stringify(report, null, 2) : wakeupText(report));
@@ -578,11 +602,11 @@ async function wakeups(args: string[]) {
 
 async function answer(args: string[]) {
   const { named, rest } = flags(args);
-  const card = Number(rest[0]);
-  if (!Number.isInteger(card) || card < 1) return fail(TAKES.answer.usage);
+  const card = positiveInteger(rest[0], TAKES.answer.usage);
+  const choice = rest[1] === undefined ? undefined : positiveInteger(rest[1], TAKES.answer.usage) - 1;
   const words = text(named.text);
   const done = await ownerClient().answer(card, {
-    ...(rest[1] !== undefined && { choice: Number(rest[1]) - 1 }),
+    ...(choice !== undefined && { choice }),
     ...(words && { text: words }),
   });
   console.log(
@@ -596,8 +620,8 @@ async function answer(args: string[]) {
 
 async function resolve(args: string[]) {
   const [id, ...words] = args;
-  const card = Number(id);
-  if (!Number.isInteger(card) || card < 1 || !words.length) return fail(TAKES.resolve.usage);
+  const card = positiveInteger(id, TAKES.resolve.usage);
+  if (!words.length) return fail(TAKES.resolve.usage);
   const { changed } = await ownerClient().resolve(card, words.join(" "));
   console.log(changed ? "结案了。" : "这张卡片已经处理过了，这次没有改动。");
 }
@@ -877,8 +901,8 @@ async function ask(args: string[]) {
   console.log(answer.duplicate ? "同一件事还在等你回答，这次没再问。" : "问了。");
 }
 
-/** A run is named by its number; anything else would reach the hub as /v1/runs/NaN and come back as "没有这个地址". */
-function runOf(word: string | undefined, usage: string) {
+/** Only decimal digits as printed by the CLI. Number alone accepts exponents and can round an ID to another one. */
+function positiveInteger(word: string | undefined, usage: string) {
   const id = Number(word);
   if (word === undefined || !/^[1-9][0-9]*$/.test(word) || !Number.isSafeInteger(id)) return fail(usage);
   return id;
@@ -887,7 +911,7 @@ function runOf(word: string | undefined, usage: string) {
 async function why(args: string[]) {
   const { named, rest } = flags(args);
   if (rest.length !== 1) return fail(TAKES.why.usage);
-  const id = runOf(rest[0], TAKES.why.usage);
+  const id = positiveInteger(rest[0], TAKES.why.usage);
   const facts = await ownerClient().why(id);
   if (named.json !== undefined) return console.log(JSON.stringify(facts, null, 2));
   const { formatWhy } = await import("./why.ts");
@@ -903,7 +927,7 @@ async function checkConformance(args: string[]) {
 }
 
 async function stop(args: string[]) {
-  const id = runOf(args[0], "用法：agent-autoloop stop <第几轮>");
+  const id = positiveInteger(args[0], "用法：agent-autoloop stop <第几轮>");
   await ownerClient().cancel(id);
   // One that's running may still finish and hand its work in: starting it over is for once it has stopped.
   console.log(
@@ -979,9 +1003,21 @@ function addPlugin(args: string[]) {
     .toLowerCase();
   if (!/^[a-z][a-z0-9-]*$/.test(name))
     fail(`插件名字「${name}」不能用：只能用小写字母、数字和 -，规则里的 use 也写这个名字`);
-  mkdirSync(path.join(HOME, "plugins"), { recursive: true });
-  const clone = spawnSync("git", ["clone", "--", url, path.join(HOME, "plugins", name)], { stdio: "inherit" });
-  if (clone.status !== 0) fail("安装失败。");
+  const plugins = path.join(HOME, "plugins");
+  const installed = path.join(plugins, name);
+  // Keep this bounded and short: Git for Windows still encounters MAX_PATH while copying hooks.
+  const staging = path.join(HOME, `.p-${randomUUID().replaceAll("-", "").slice(0, 16)}`);
+  // The clone no longer lands on an installed plugin, so Git can't say that one is in the way: say it before cloning.
+  if (existsSync(installed)) fail(`插件「${name}」已经装在 ${installed}；要重装，先删掉这个文件夹。`);
+  mkdirSync(plugins, { recursive: true });
+  try {
+    const clone = spawnSync("git", ["clone", "--", url, staging], { stdio: "inherit" });
+    if (clone.status !== 0) throw new Error("clone failed");
+    renameSync(staging, installed);
+  } catch {
+    rmSync(staging, { recursive: true, force: true });
+    fail("安装失败。");
+  }
   console.log(`已安装 ${name}。`);
 }
 

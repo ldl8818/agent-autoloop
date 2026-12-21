@@ -39,6 +39,8 @@
 
 ## 规则
 
+`rules.json` 和 `config.json` 用 UTF-8 保存。读取时会忽略文件开头的字节顺序标记（BOM），字符串里的字符原样保留。
+
 ```jsonc
 {
   "timezone": "Asia/Shanghai", // 定时和“今天”用的时区，默认系统时区
@@ -128,7 +130,7 @@ POST /v1/events                    Authorization: Bearer <来源的密钥>
 - `id` 和 `type` 必填。同一来源同一 `id` 只记一次，所以来源尽管重发。
 - `subject` 只能是标识符（字母、数字和 `# . _ : / @ -`），`link` 只能是纯 ASCII 网址，因为它们会进提示词。`summary`、`detail` 不进提示词。
 - 没有规则匹配的事件也留着，`agent-autoloop status` 看得到。
-- 字段上限：`id` 200 个字、`subject` 100、`summary` 200、`detail` 4000、`link` 500，`type` 64 个字符。
+- 字段上限：`id` 200 个字、`subject` 100、`summary` 200、`detail` 4000、`link` 500，`type` 64 个字符。内置的 GitHub、GitLab 来源和交付轮询以 `仓库全名#编号` 为对象（没有编号的只写仓库全名）；放不下时截短仓库全名，末尾接 `-` 和整个全名 SHA-256 的前 8 位，编号保持完整，同一仓库的不同事项、开头相同的不同仓库都分得开。放得下的仓库全名照原样。
 
 来源想知道发出去的事件后来怎么样了，用同一把密钥按应答里的 `event` 编号查，隔一段时间查一下还没结束的就行：
 
@@ -155,7 +157,8 @@ GET /v1/events/34                  Authorization: Bearer <来源的密钥>
 
 三种别的进法，到中台都是同一种事件：
 
-- **定时**：规则写 `cron`。错过的（比如电脑合盖了）醒来只补最近的一次。重复的时刻（夏令时）只跑第一次，不存在的时刻跳过。
+- **定时**：规则写 `cron`。错过的（比如电脑合盖了）醒来只补最近的一次。重复的时刻（夏令时）只跑第一次，不存在的时刻跳过。改了 `cron` 或时区，或者规则删掉、改成只接事件后再加回，都和新建一样从那一刻起等下一个时刻，不补之前错过的。
+  日和星期有一栏以 `*` 开头时，两栏都要匹配，否则匹配任一栏即可。检查规则和安排下次运行时，最多向后查一个公历周期（400 年），因此能找到相隔多年的闰日，仍会拒绝 `0 9 30 2 *` 这样的无效日期。
 - **别人家的 Webhook**：`POST /v1/in/<来源>`。来源配了 `adapter`，就交给 `plugins/<adapter>/source.ts` 里的函数验签、翻译成事件，它只翻译，不发请求。验签用的秘密放在 `secrets.env` 的 `AGENT_AUTOLOOP_SECRET_<来源>`（来源名转大写，`-` 换成 `_`，改完重启中台），不进 `rules.json`。
 - **轮询**：不用连公网，没新东西不花 Token。规则定时叫一段脚本（也是一个 Agent），脚本在回执的 `events` 里交回新事件。事件的 `id` 要稳定，读的范围可以重叠，中台会去重；脚本要在回执交出去之后才推进自己的游标，或者干脆不留游标。
 
@@ -221,7 +224,8 @@ POST /v1/runs/12/result    Authorization: Bearer <token>   Result
 // Result
 {
   "outcome": "done" | "nothing" | "failed" | "cancelled",
-  "summary": "一句话", "error": "没跑成的原因", "limitedUntil": "2026-11-06T13:50:00+08:00", "session": "…",
+  "summary": "一句话", "error": "没跑成的原因", "session": "…",
+  "limitedUntil": "2026-11-06T13:50:00+08:00", // 仅 outcome 为 failed 时可填
   "usage": { "input": 0, "output": 0, "cached": 0, "cost": 0 },
   // 下面就是回执，一个事务里一次生效
   "ask":     [{ "title", "text", "options": ["…", "…"], "recommend": 0, "about": "留给接着干的自己", "key": "这件事的固定名字" }],
@@ -238,7 +242,7 @@ POST /v1/runs/12/result    Authorization: Bearer <token>   Result
 - 需要本人恢复连接、登录或身份验证时，用 `done` 结束本轮并交 `ask`，不交 `failed`。`done` 表示本轮结束，未完成的事项由卡片继续跟进，不代表网页已经验收。同一阻塞已有 `open` 卡片时不重复提问，不用 `later` 定时重试；`waiting` 里同一阻塞已有的复查用 `cancel` 取消。保留已完成业务，`about` 写清恢复后只做哪些剩余步骤。
 - `usage` 由接单程序上报本次执行的用量，包含这次执行的回执重写；每一项都可以没有：`input`、`output`、`cached` 是 Token 数，`cost` 是美元。`input` 是全部输入，包括从缓存读的和写进缓存的；`cached` 是其中从缓存读的部分，价格通常只有一小部分，所以单独列出。中台把同一轮各次执行的已报数值相加，重复提交不重复计费；没有上报的字段保持缺省，不当成零。`agent-autoloop status` 按完成时间汇总今天和最近 7 天已结束的轮次，没上报的轮数如实写出来。
 - 有的 Agent 只给会话累计值（Codex 的 Token、Claude Code 的费用）。接单程序减去这次启动前的累计值再上报，所以这里总是本次的量；没有记录的续接不报这几项，详见[插件说明](plugins.md#agent-插件)。
-- `ask` 的 `key` 范围是这个事项：同一个 `key` 的卡片还开着就不再发。关掉之后再问是新的一次。
+- `ask` 的 `key` 只在同一条规则的同一事项内查重。同一个 `key` 的卡片还开着就不再发，关掉之后再问是新的一次。按 `subject` 并行时，`app` 的 `prod:approve` 和 `app:prod` 的 `approve` 分属两个事项，各发一张卡片。
 - `notice` 可选填布尔字段 `fyi`：`true` 表示「仅告知」，卡片创建时就是 `closed`，仍会在创建后的 24 小时内投递，飞书显示灰卡、不带「已处理」按钮；不会进入后续轮次的 `open`，点击也不会产生回答事件。省略或填 `false` 时，通知带「已处理」按钮，也能被 `resolve` 结案。它一创建就结案了，所以同一个 `key` 下一轮再写还会再发一张；同一轮重试只发一次。规则写了 `tell: "never"` 时照样不发。老中台不认识这个字段，会拒收整份回执：中台和接单程序分开部署时先升中台。
 - `resolve` 只能结同来源、同组、这一轮领活前就有的卡片，越界的写进 `rejected`，不影响这一轮的结果。
 - `later` 的 `key` 范围是这个事项，同一个 `key` 再写一次就是改时间。
@@ -258,9 +262,9 @@ POST /v1/runs/12/result    Authorization: Bearer <token>   Result
 ```
 ````
 
-代码块可有可无。没有 `agent-autoloop` 代码块、最后一个 `json` 代码块里却只有回执字段的，算回执标错了，按下面重写；普通的 `json` 不受影响。Agent 不需要装任何东西、不需要连中台，所以沙箱里的、云端的 Agent 也能接。
+业务回复可以省略代码块。同一条消息写了多个 `agent-autoloop` 代码块时，取最后一个。最后一块没有正确收尾时要求重写，不执行前面的回执。没有 `agent-autoloop` 代码块、最后一个 `json` 代码块里却只有回执字段的，算回执标错了，按下面重写；普通的 `json` 不受影响。Agent 不需要装任何东西、不需要连中台，所以沙箱里的、云端的 Agent 也能接。
 
-回执写错不重做业务：接单程序接着原会话，只让它把最后一条消息重写一遍，最多两次；没有会话的 Agent（比如 `command`）不重写，直接走下面这句。还是读不懂，或重写进程启动失败、报错、超时、没有输出，就保留原业务消息第一行的结局，回执作废，推一张卡片告诉你原文在哪（每一轮的输出在这一轮结束后留 14 天）；补回执失败不会把已完成的业务变成自动重试。
+回执写错不重做业务：接单程序接着原会话，只让它把最后一条消息重写一遍，最多两次；没有会话的 Agent（比如 `command`）不重写，直接走下面这句。重写时漏掉回执、回执仍然读不懂，或重写进程启动失败、报错、超时、没有输出，就保留原业务消息第一行的结局，回执作废，推一张卡片告诉你原文在哪（每一轮的输出在这一轮结束后留 14 天）；补回执失败不会把已完成的业务变成自动重试。
 
 ### 接一个新 Agent
 
@@ -280,7 +284,9 @@ export default {
 };
 ```
 
-`started` 表示 Agent 已经收下这一轮的提示词，无论后来跑完、出错还是进程没了都要带上。带了它，这一轮再出错就算没跑成，留在原会话由中台重派；不带，接着旧会话跑时的失败都当成接不上，开新会话把提示词再跑一遍。`finished` 表示这一轮真的结束了，过 30 秒还不退出就停掉它；后台任务还没跑完、Agent 还要回来接着干时不算。
+`started` 表示 Agent 已经收下这一轮的提示词，无论后来跑完、出错还是进程没了都要带上。带了它，这一轮再出错就算没跑成，留在原会话由中台重派；不带，接着旧会话跑时的失败都当成接不上，开新会话把提示词再跑一遍。`finished` 表示这一轮真的结束了，后台任务还没跑完、Agent 还要回来接着干时不算。程序自行退出时，插件仍会读到实际退出码。报了 `finished` 后过 30 秒还不退出，接单程序会停掉它，按退出码 0 让插件读取最后的输出。
+
+后台任务让 Claude Code 在同一进程里多次回复时，结论取最后一条消息，回执取最近一次写的。最近一次回执标错或没有收尾，接单程序会要求重写，避免执行更早的请求。
 
 专用插件的 `access` 三档，翻译成各自 CLI 的权限：`read` 只读，`edit` 只改工作目录（默认），`full` 完整权限、不审批。只读不等于读不到密钥，要隔离密钥请用系统账号或容器。`command` 只传命令参数，不替任意程序限制权限。
 
@@ -371,7 +377,7 @@ POST /v1/runs/12/cancel     {}
 
 `channels` 里的 `online` 只说明通道程序还在来领卡片，不说明卡片送到了：最近一张卡片没送到时，这个通道多一项 `lastFailure`（`card`、`tries`、通道报的 `error`，`givenUp` 表示试满了一小时、已经放弃；卡片在送到前被结掉也不会再发），送到了或还没发过就没有这一项，`agent-autoloop doctor` 照它提醒。
 
-整份状态在同一个快照里读出，`seq` 是那时的日志序号：自己做看板的，先取状态，再从 `GET /v1/stream?after=<seq>` 接着读，不漏也不重。`cards`、`recentCards` 在这里多带两项：`lane` 是卡片所在的事项（写了 `parallel` 的规则是事件的对象，别的规则是空字符串），`about` 是提问时留给接着干的那一轮的说明。通道拿得到 `lane`，拿不到 `about`；卡片页两项都拿不到。`lines`、`runs`、`cards`、`recentCards` 的每一项还带规则的 `tags`（见上面规则一节）。旧客户端忽略这些字段即可。
+整份状态在同一个快照里读出，`seq` 是那时的日志序号：自己做看板的，先取状态，再从 `GET /v1/stream?after=<seq>` 接着读，不漏也不重。`cards`、`recentCards` 在这里多带两项：`lane` 是卡片所在的事项（写了 `parallel` 的规则是事件的对象，别的规则是空字符串），`about` 是提问时留给接着干的那一轮的说明。通道拿得到 `lane`，拿不到 `about`；卡片页两项都拿不到。`lines`、`runs`、`cards`、`recentCards` 的每一项还带规则的 `tags`（见上面规则一节）。`blocked` 列出最近 20 条因为超过处理链上限而记录、没有派发的事件，带上层数、上限和发出它的轮次；这些事件不再混进 `unrouted` 的“没有规则接”列表。旧客户端忽略这些字段即可。
 
 `GET /healthz` 不带密钥，返回 `{ "ok": true, "commit": "<中台运行的版本>" }`；`doctor`、服务状态和一致性检查都用它判断中台是否在线。
 
@@ -413,7 +419,7 @@ POST /v1/rules/巡检/run        { "subject": "#12", "reason": "看一眼" }    
 
 命令行：`agent-autoloop pause <规则> [--reason 原因] [--until 时间]`、`resume <规则>`、`replay <规则> --since <时间>`、`run <规则> [--subject 对象] [--reason 说明]`。`pause` 说明暂停期间的事件不排队、恢复时会列出；`resume` 列出这次暂停跳过的事件（最多 20 条，多了写明共几条），并给出补跑这一段的 `replay` 命令；`status` 列出暂停中的规则、从什么时候起、跳过了几条和最近 5 条。已经恢复的规则以前跳过的事件不再出现在 `status` 里。
 
-`agent-autoloop check [文件]` 只读文件、校验规则，不打开中台数据库，也不把文件载入中台；不写文件名就查 `rules.json`。可以先校验一份草稿再换上去。`/v1/state` 一次给最近 60 轮，`?before=<nextBefore>` 翻更早的。`agent-autoloop runs [规则] [--before <第几轮>]` 一次列 20 轮做完的。指定规则时，使用本人密钥请求 `GET /v1/runs?rule=<URL 编码的规则名>[&before=<编号>]`，返回 `{now, timezone, runs, nextBefore}`。轮次与 state 同形，按编号倒序，排除 queued 和 claimed；before 不含该轮，末页游标为 null，规则没有历史时返回空列表。旧中台没有这个地址时，命令行仍从 state 翻页筛选。`agent-autoloop wakeups [规则] [--limit 条数] [--json]` 也这样翻页，默认看最近 100 轮，再逐轮读 `why` 的事实，按规则和叫醒原因分组：到期复查只认中台自己的定时器，人工回答只认卡片的回答，来源发来的同名事件算别的事件，几种原因并进一轮的单列；每组给出轮数、有过失败的轮数、已上报的用量合计和覆盖的轮数，以及几个轮次编号。统计在命令行这边做，协议不变。
+`agent-autoloop check [文件]` 只读文件、校验规则，不打开中台数据库，也不把文件载入中台；不写文件名就查 `rules.json`。可以先校验一份草稿再换上去。`/v1/state` 一次给最近 60 轮，`?before=<nextBefore>` 翻更早的。`agent-autoloop runs [规则] [--before <第几轮>]` 一次列 20 轮做完的。它使用本人密钥请求 `GET /v1/runs[?rule=<URL 编码的规则名>&before=<编号>]`，不写 `rule` 就跨规则列出；返回 `{now, timezone, runs, nextBefore}`。轮次与 state 同形，按编号倒序，排除 queued 和 claimed；before 不含该轮，末页游标为 null，指定的规则没有历史时返回空列表。旧中台没有这个地址或还要求规则名时，命令行仍从 state 翻页筛选。`agent-autoloop wakeups [规则] [--limit 条数] [--json]` 也这样翻页，默认看最近 100 轮，再逐轮读 `why` 的事实，按规则和叫醒原因分组：到期复查只认中台自己的定时器，人工回答只认卡片的回答，来源发来的同名事件算别的事件，几种原因并进一轮的单列；每组给出轮数、有过失败的轮数、已上报的用量合计和覆盖的轮数，以及几个轮次编号。统计在命令行这边做，协议不变。
 
 `/v1/state` 的 `spending.today`、`spending.week` 独立于分页，按规则时区的今天和过去 7 × 24 小时的完成时间汇总。每项含 `rounds`、`tokens`、`cached`、`cost`、`missingTokens`、`missingCost`，`tokens` 是输入加输出，`cached` 是其中从缓存读的，后两项是没报对应用量的轮数；从未开始就取消的轮次不计入。
 
@@ -482,13 +488,13 @@ Node 请求转换层只把 Node 的请求变成 Request；文件、SQLite 连接
 
 插件入口统一为 `plugins/<名字>/agent.ts`、`channel.ts` 或 `source.ts`，先找安装目录，再找引擎内置目录。`agent-autoloop add <git 地址>` 将插件仓库克隆到安装目录的 `plugins/<仓库名>`，仓库根目录直接放入口文件，不自动更新，不执行安装脚本。目录名就是插件名：仓库名转成小写，只能用小写字母、数字和 `-`，不符合的会被拒绝。插件是本人安装的可信代码，事件不能指定插件路径。
 
-事件接受可选的 `hops`，非负安全整数，缺省为 0。回执事件强制使用本轮所有事件最大 hops 加 1；提问的回答和 later 定时延续原深度。超过 8 的事件仍记录但不派发，并产生通知；重复提交不重复通知。这是中台内处理链的限制，外部来源直接发出的新事件可以从 0 开始。旧日志没有 hops 时按 0 读取。
+事件接受可选的 `hops`，非负安全整数，缺省为 0。回执事件强制使用本轮所有事件最大 hops 加 1；提问的回答和 later 定时延续原深度。超过 8 的事件仍记录但不派发，并产生通知；通知写明发出它的轮次、事件和层数，`status` 单列这些事件，写明要由它原来的来源从 0 层重新发出、发出它的是哪一轮（规则按来源接事件，来源的密钥只在来源那里，命令行也带不全事件的详情，所以不给现成命令），发出事件那一轮的 `why` 也注明没有派发。重复提交不重复通知。这是中台内处理链的限制，外部来源直接发出的新事件可以从 0 开始。旧日志没有 hops 时按 0 读取。
 
 `DELETE /v1/keys/<source|worker|channel|owner>/<名字>` 只接受本人密钥；名字按 URL 编码传入，返回 `{ok:true, changed}`：要删的密钥本来就不存在时 `changed` 为 false，也不追加事实。`agent-autoloop key remove <种类> <名字>` 调用正在运行的中台，删除立即唤醒并拒绝该密钥的长轮询，关闭日志订阅。已领取的一轮继续用独立的轮次 token 交结果。
 
 `protocol/schema.json` 使用 JSON Schema 2020-12，定义事件、回执、任务、卡片和日志的格式。`agent-autoloop conformance <测试地址> --config <文件>` 走真实 HTTP；文件包含 `keys`（source、worker、channel、owner 四把测试密钥）、能匹配测试规则的 `eventType` 和通道允许的 `answerer`。规则要能把该来源和类型交给该接单程序，`parallel` 至少为 2，通道要限制回答人。检查会写入事件和卡片，只在专用测试中台运行；同一个测试中台可以连续检查。各来源的签名格式由对应插件的测试检查。
 
-文字上限按 Unicode 码点计算：卡片回答的 `text` 最多 4000 字、`by` 最多 500 字、`ref` 最多 500 字，通道回报的消息编号最多 500 字。`usage` 必须是数值非负且有限的对象，不能是数组；`later.at` 必须是真实日期的 ISO 日期时间，带 `Z` 或时区偏移。回执先核验整体，再执行。
+文字上限按 Unicode 码点计算：卡片回答的 `text` 最多 4000 字、`by` 最多 500 字、`ref` 最多 500 字，通道回报的消息编号最多 500 字。`usage` 必须是数值非负且有限的对象，不能是数组；`later.at` 必须是真实日期的 ISO 日期时间，带 `Z` 或时区偏移。回执先核验整体，再执行。每个请求最多 1 MiB，超过返回 413；回执各项都在上限内也可能加起来超过，接单程序交之前先量整份结果，超了按回执写错处理，让 Agent 少交几个事件或把 `detail` 写短。
 
 `npm test` 包含种子 24301 的 200000 步模拟，以及两台接单程序、两条来源事件、一张问题卡片的全部 8! 种动作顺序。模拟每 128 步换一个独立场景，每个场景结束前停止故障并把工作处理完；每次状态转换都检查不变量和完整日志重放。定时事件由真实到期表触发，恢复后检查到期任务没有遗留。它证明这些有限场景，不代表任意大小状态空间已被穷尽。单独复现：`node sim/random.ts 24301 200000`、`node sim/enumerate.ts`。
 
@@ -500,17 +506,19 @@ Node 请求转换层只把 Node 的请求变成 Request；文件、SQLite 连接
 
 ### ACP 和 MCP
 
-`use: "acp"` 配合 `command: ["某个 ACP 程序", "启动参数"]` 使用 stdio ACP v1，ACP Agent 必须写 `command`，没写时这一轮算没跑成，原因里写着缺什么。桥接先初始化，再新建或接着旧会话：Agent 声明了 `loadSession` 就用 `session/load`，只声明 `sessionCapabilities.resume` 就用 `session/resume`。加载时重放的历史不算这一轮的回复，思考和工具输出不进回执。新建或接回会话后、发提示词前，Agent 列出了可选模型（`models.availableModels`）或 `configOptions` 里 `category` 为 `model`、`thought_level` 的选项时，桥接按这个 Agent 的 `model`、`effort` 选上：整串的模型编号用 `session/set_model`，选项里的值用 `session/set_config_option`。写了它没列出的，提示词不发出去，这一轮算没跑成，原因先列出可选的，最后写规则里的哪个名字不在其中；什么都没列出的 Agent 里这两项不生效。提示词发出去就算这一轮开始了，之后再断就留在原会话重派。接着旧会话时上一次可能已经干了一半，只有 Agent 明确拒绝这个会话（回了错误，或两种恢复都不支持）才开新会话；程序起不来、初始化出错、加载中途断了都留在原会话重派。会话正被别的程序打开（错误的 `data.reason` 是 `thread_active_writer`）也不算拒绝：这一轮算没跑成，原因是 Agent 自己的话，留在原会话过一会儿重派，连续第 3 次的卡片会带上这句话，告诉你要关掉什么。其他错误都算拒绝，不看错误码：官方 Codex 适配器对真不存在的会话回的是 -32603。只有 `end_turn` 且有最后一条文字消息才算完成：有 `messageId` 就按它分消息，没有时思考、工具调用和做完或失败的工具更新都算分界。一轮没完成时桥接马上交代原因，Agent 过 30 秒还不走就连同进程组一起停掉。消息只按换行分帧，读不懂的行算这一轮没跑成。会话编号交给中台保存。没有声明文件读写、终端或交互登录能力，Agent 用自己的工具；需要登录时先用它自己的命令行登录。
+`use: "acp"` 配合 `command: ["某个 ACP 程序", "启动参数"]` 使用 stdio ACP v1，ACP Agent 必须写 `command`，没写时这一轮算没跑成，原因里写着缺什么。桥接先初始化，再新建或接着旧会话：Agent 声明了 `loadSession` 就用 `session/load`，只声明 `sessionCapabilities.resume` 就用 `session/resume`。加载时重放的历史不算这一轮的回复，思考和工具输出不进回执。新建或接回会话后、发提示词前，Agent 列出了可选模型（`models.availableModels`）或 `configOptions` 里 `category` 为 `model`、`thought_level` 的选项时，桥接按这个 Agent 的 `model`、`effort` 选上：整串的模型编号用 `session/set_model`，选项里的值用 `session/set_config_option`。切换模型的响应带有 `configOptions` 数组时，桥接用它替换原列表，再按新的选项编号和可选值设置思考深度。响应没带这个数组时沿用原列表。写了它没列出的，提示词不发出去，这一轮算没跑成，原因先列出可选的，最后写规则里的哪个名字不在其中；什么都没列出的 Agent 里这两项不生效。提示词发出去就算这一轮开始了，之后再断就留在原会话重派。接着旧会话时上一次可能已经干了一半，只有 Agent 明确拒绝这个会话（回了错误，或两种恢复都不支持）才开新会话；程序起不来、初始化出错、加载中途断了都留在原会话重派。会话正被别的程序打开（错误的 `data.reason` 是 `thread_active_writer`）也不算拒绝：这一轮算没跑成，原因是 Agent 自己的话，留在原会话过一会儿重派，连续第 3 次的卡片会带上这句话，告诉你要关掉什么。其他错误都算拒绝，不看错误码：官方 Codex 适配器对真不存在的会话回的是 -32603。只有 `end_turn` 且有最后一条文字消息才算完成：有 `messageId` 就按它分消息，没有时思考、工具调用和做完或失败的工具更新都算分界。一轮没完成时桥接马上交代原因，Agent 过 30 秒还不走就连同进程组一起停掉。消息只按换行分帧，读不懂的行算这一轮没跑成。会话编号交给中台保存。没有声明文件读写、终端或交互登录能力，Agent 用自己的工具；需要登录时先用它自己的命令行登录。
 
 权限只选一次性的选项：`read` 允许结构化的读和搜索，`edit` 再允许工作目录内的编辑（核对符号链接，经过找不到目标的链接算在目录外），`full` 允许其他操作。权限请求只带工具调用编号时，按这次调用之前说过的种类和路径判断，请求自己带的字段优先。未提供相应选项就取消。权限依赖 Agent 遵守 ACP，不提供额外的系统隔离；规范允许 Agent 不询问就执行，这种操作 `access` 拦不住，要用 Agent 自己的模式限制。官方 Codex 适配器给的拒绝选项（`reject_once`）只有 `cancel`，选了它整轮以 `stopReason: cancelled` 结束，算没跑成，由中台重派；`read`、`edit` 档下要跑命令的请求就是这样回来的，所以 Agent 非跑命令不可时，给 `full` 或用它自己的模式。`tier` 不生效。核对依据：[初始化](https://agentclientprotocol.com/protocol/v1/initialization)、[会话](https://agentclientprotocol.com/protocol/v1/session-setup)、[工具权限](https://agentclientprotocol.com/protocol/v1/tool-calls)。
 
 `agent-autoloop mcp` 提供 stdio MCP，固定支持 [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) 版，不支持 2026-07-28 的无握手协议。工具为 `status`、`runs`、`why`、`answer`、`resolve`、`stop`、`emit`、`tell`、`pause`、`resume`、`replay`、`run`；`status` 可带 `before` 往前翻轮次，`runs` 列出做完的轮次，可带 `rule` 只看一条规则、`before` 接着上一页往前翻；按本机已有的本人或来源密钥展示工具，`pause`、`resume`、`replay`、`run` 和命令行同名命令一样要本人密钥。除 `why` 外，工具声明对象输出 Schema，成功时在 `structuredContent` 返回对象，也在文本块保留同一份序列化 JSON，旧客户端可以照旧读取；`why` 返回事实数组，而 2025-11-25 的结构化结果只能是对象，所以仍只返回文本 JSON。它调用同样的 HTTP 接口，不直接改数据库；密钥留在本机 `config.json`。MCP 客户端把程序设为 `node`，参数设为引擎的绝对路径 `bin/agent-autoloop.ts` 和 `mcp`，环境里指定 `AGENT_AUTOLOOP_HOME`。标准输出只写 JSON-RPC。消息只按换行分帧；每个工具调用各自回复，慢调用不挡 `ping`。它不区分调用方，都按本人记录（`answer` 记成本人，`emit` 不带层数），不要配进接单程序启动的 CLI 的用户级配置，否则一轮能自己回答自己的卡片。
 
+客户端发送 `notifications/cancelled` 时，仍在执行的对应工具调用会停止等待中台，释放 HTTP 请求，也不再回复这个调用；未知、已经完成或格式不正确的取消通知直接忽略。取消不能撤销中台在通知到达前已经提交的回答、停止、事件等副作用，需要核实时再读取状态。
+
 ### 通道模板与命令行示例
 
 Webhook 通道的 `config.json` 配置使用 `use: "webhook"`、`url` 和 `platform`，后者可选 `dingtalk`、`wecom`、`slack`、`discord`。不写 platform 时可用 `body` 自定义模板，字符串里的 `{text}` 替换为卡片内容。四个模板对照官方文档：[钉钉](https://open.dingtalk.com/document/orgapp/custom-bot-send-message-type)、[企微](https://developer.work.weixin.qq.com/document/path/91770)、[Slack](https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/)、[Discord](https://discord.com/developers/docs/resources/webhook#execute-webhook)。企微把普通网址显示为“打开链接”，把无选项通知的结案地址显示为“点击处理”，不再另列“1. 已处理”；卡片里写的链接标记和尖括号换成全角照字显示，不会被画成链接、标签或提及。钉钉和企微检查响应的 `errcode`，Slack 检查 `ok`；Discord 禁止文字触发提及。超过企微 2048 字节或 Discord 2000 字的卡片会报告失败，不截断问题或回答链接。Webhook 本身没有幂等保证，消息发送成功但报告丢失时可能重发。
 
-桌面通知 `desktop` 是新安装默认打开的通道：macOS 用 `osascript`，Linux 用 `notify-send`，Windows 用 PowerShell 的系统托盘通知。通知标题是“Agent 问你一个问题”，正文是卡片标题、“来源：<规则名>”（卡片带规则且标题不是规则名时）和“运行 agent-autoloop status 查看”；Unix 的文字通过 `--` 后的参数传入；Windows 把 JSON 数据编码后交给固定脚本解码，不把文字当 PowerShell 执行。没有图形会话时不调用通知程序，报告 `skipped-<卡片编号>`，不反复打扰；之后的新卡片发送前会再看一次，桌面出现了就照常通知；卡片仍可通过命令行查看和回答。有图形会话但通知命令不存在或失败时报告 `failed`，由中台安排重试。卡片更新只报告，不重复弹出。
+桌面通知 `desktop` 是新安装默认打开的通道：macOS 用 `osascript`，Linux 用 `notify-send`，Windows 用 PowerShell 的系统托盘通知。通知标题按卡片种类分：提问是“Agent 问你一个问题”，通知卡片是“Agent 告诉你一件事”；正文是卡片标题、“来源：<规则名>”（卡片带规则且标题不是规则名时）和“运行 agent-autoloop status 查看”；Unix 的文字通过 `--` 后的参数传入；Windows 把 JSON 数据编码后交给固定脚本解码，不把文字当 PowerShell 执行。没有图形会话时不调用通知程序，报告 `skipped-<卡片编号>`，不反复打扰；之后的新卡片发送前会再看一次，桌面出现了就照常通知；卡片仍可通过命令行查看和回答。有图形会话但通知命令不存在或失败时报告 `failed`，由中台安排重试。卡片更新只报告，不重复弹出。
 
 `examples/worker.sh` 和 `examples/channel.sh` 只用 shell 内置命令、curl、jq。设置 `AGENT_AUTOLOOP_URL`、`AGENT_AUTOLOOP_KEY` 后运行；`AGENT_AUTOLOOP_ONCE=1` 只领一次。接单示例交回 `AGENT_AUTOLOOP_RECEIPT` 中的 JSON，默认交回完成；通道示例把卡片输出到终端，再报告送达。它们是短任务示例，不适合长任务；长任务使用 `worker/` 的心跳、停止和恢复。`tests/examples.test.ts` 在通过协议一致性检查的临时中台上实际运行两个脚本，覆盖提问、送达、回答、继续和错误密钥。
 
@@ -543,7 +551,7 @@ Apple M5 Pro、24 GB、Node 24.21.0，用 `node scripts/history.ts 1000 10000 10
 交付是 `plugins/delivery` 的普通 Agent 进程，内核不认识它。对外契约固定为：项目 `main` 上的 `ops/delivery.json`、四个标签（`deliver`、`deliver-attended`、`deliver-review`、`ask-owner`）、提交状态 `delivery`、审查状态（默认 `agent-review`，可由 `review.status` 或 `--review-status` 指定）、可信账号写入的来源声明 `delivery-agent/<PR 编号>`，以及 Ship 复用 Action `plugins/delivery/action.yml`（项目固定到完整 40 位 SHA）。详细规则配置、参数与示例见[配置手册](../skills/agent-autoloop/SKILL.md#交付流水线)。
 
 - **信任边界**：配置与审查要点只从 `main` 读取；审查只把裸 Git 对象导出为只读无符号链接的纯文本快照（`changes.txt`、`main/`、`changed/`），绝不检出或运行 PR 代码、测试、配置或 hooks；审查看不到内容的章鱼合并直接拦截。
-- **审查策略与账本**：审查器输出高/中/低风险清单（无通过或拒绝权），由主开发负责人逐条填写「处理：」（全部明确不改可在原提交放行；声称已修须推新提交，发现全在 `internal` 内部文档时只删文档的推送也算修复）。普通路径一轮定案；高风险路径（`review.xhigh`）或 `deliver-review` 改了代码时在同会话做一次轻量复核。只删内部文档免审；新增内部文档正文进审查（`# 说明文字`），改类型或权限的内部文档按代码审。共用策略中 `review.xhigh`、分支回退或 `deliver-review` 覆盖免审（已在 `agents` 中配了非空列表的仍按其配置，免审或未列出的走 `default`）。
+- **审查策略与账本**：审查器输出高/中/低风险清单（无通过或拒绝权），由主开发负责人逐条填写「处理：」（全部明确不改可在原提交放行；声称已修须推新提交，以“接受”开头、又写了已修、已改、已补或修好的也算声称已修；发现全在 `internal` 内部文档时只删文档的推送也算修复）。普通路径一轮定案；高风险路径（`review.xhigh`）或 `deliver-review` 改了代码时在同会话做一次轻量复核。只删内部文档免审；新增内部文档正文进审查（`# 说明文字`），改类型或权限的内部文档按代码审。共用策略中 `review.xhigh`、分支回退或 `deliver-review` 覆盖免审（已在 `agents` 中配了非空列表的仍按其配置，免审或未列出的走 `default`）。
 - **检查、合并与发布**：完整检查只认当前提交最新一次 `pull_request` 工作流及全部必需 job 成功（草稿与 `skipped` 不算）；同仓库多 PR 并发审查和检查，仅最终同步与合并按仓库串行加锁；`check.follow_main: false` 允许后续 `main` 前进后直接合并已检提交；交付前已失败的检查自动重跑一次。发布范围对比健康版本到目标提交的完整差异，仅普通内部文档变化可跳过发布；健康接口默认仅允许 HTTPS（测试开关额外允许 `http://127.0.0.1`）。
 
 ## 版本与兼容

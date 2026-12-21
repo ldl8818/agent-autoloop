@@ -51,7 +51,7 @@ const SPENDING = `SELECT COUNT(*) AS rounds,
   COALESCE(SUM(json_extract(usage, '$.cost')), 0) AS cost,
   COUNT(*) - COUNT(COALESCE(json_extract(usage, '$.input'), json_extract(usage, '$.output'))) AS missingTokens,
   COUNT(*) - COUNT(json_extract(usage, '$.cost')) AS missingCost
-  FROM runs WHERE finished_at >= ? AND (claimed_at IS NOT NULL OR usage IS NOT NULL)`;
+  FROM runs WHERE finished_at >= ? AND (claimed_at IS NOT NULL OR usage IS NOT NULL OR attempts > 0)`;
 
 const COUNTS = `
   SELECT rule, agent, state, COUNT(*) AS count,
@@ -70,6 +70,7 @@ const EVENTS_OF_RUN = `
 type Reads = {
   all: <T>(sql: string, params?: SQLInputValue[]) => T[];
   view: (card: Row) => ReturnType<typeof cardView>;
+  blocked: () => Row[];
   unrouted: () => Row[];
 };
 
@@ -155,20 +156,35 @@ function runView(run: Row, all: Reads["all"], tags: string[]) {
   };
 }
 
-export function ruleHistory(all: Reads["all"], rules: Rules, rule: string, before?: number) {
+export function runHistory(all: Reads["all"], rules: Rules, rule?: string, before?: number) {
   const limit = 20;
-  const rows = all<Row>(
-    `SELECT * FROM runs WHERE rule = ? AND state NOT IN ('queued', 'claimed') ${before === undefined ? "" : "AND id < ?"}
-     ORDER BY id DESC LIMIT ?`,
-    before === undefined ? [rule, limit + 1] : [rule, before, limit + 1],
-  );
+  const clauses = ["state NOT IN ('queued', 'claimed')"];
+  const params: SQLInputValue[] = [];
+  if (rule !== undefined) {
+    clauses.unshift("rule = ?");
+    params.push(rule);
+  }
+  if (before !== undefined) {
+    clauses.push("id < ?");
+    params.push(before);
+  }
+  const rows = all<Row>(`SELECT * FROM runs WHERE ${clauses.join(" AND ")} ORDER BY id DESC LIMIT ?`, [
+    ...params,
+    limit + 1,
+  ]);
+  const tags = tagsOf(rules);
   return {
-    runs: rows.slice(0, limit).map((run) => runView(run, all, tagsOf(rules)(rule))),
+    runs: rows.slice(0, limit).map((run) => runView(run, all, tags(run.rule))),
     nextBefore: rows.length > limit ? rows[limit - 1].id : null,
   };
 }
 
-export function stateOf(now: number, before: number | undefined, rules: Rules, { all, view, unrouted }: Reads) {
+export function stateOf(
+  now: number,
+  before: number | undefined,
+  rules: Rules,
+  { all, view, blocked, unrouted }: Reads,
+) {
   const seen = new Map(
     all<Row>("SELECT kind, name, seen_at FROM seen").map((row) => [`${row.kind}:${row.name}`, row.seen_at as string]),
   );
@@ -276,6 +292,18 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     runs: visible.map((run) => runView(run, all, tags(run.rule))),
     hasMore,
     nextBefore: hasMore ? page[PAGE - 1].id : null,
+    blocked: blocked().map(
+      ({
+        source,
+        type,
+        subject,
+        summary,
+        hops,
+        blocked_limit: blockedLimit,
+        origin_run: originRun,
+        received_at: receivedAt,
+      }) => ({ source, type, subject, summary, hops, blockedLimit, originRun, receivedAt }),
+    ),
     unrouted: unrouted(),
   };
 }

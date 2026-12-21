@@ -8,6 +8,7 @@
 // version before the answer; an open one is sent again with buttons that don't count.
 // A slow CLI call must not block the hub's HTTP loop while looking up a user, sending or updating a card.
 // An ask card that only takes choices loses the account someone would type; words without a choice must still answer.
+// Clicking an option doesn't carry what's typed in the box; saying so only in the placeholder hides it while typing.
 // A U+2028 or U+2029 in what someone typed, which JSON leaves as it is, cuts the click's line and loses the click.
 // Older lark-cli releases reject `--content -`, so a first card must not depend on that stdin convention.
 // Switching to the upstream card must restore its full text and visible answer form without changing callback identity.
@@ -276,6 +277,16 @@ test("a card shows its options while it's open, and what became of it after", ()
   assert.ok(
     noticeOpen.includes('"form_action_type":"submit"'),
     "the way a Feishu 2.0 card marks a form's submit button",
+  );
+  const askOpen = JSON.stringify(render(base).body.elements);
+  assert.ok(askOpen.includes("ask_text_submit_5"), "an ask card can take words too, not only a choice");
+  assert.ok(askOpen.includes('"name":"note"'), "the ask form's field has a name, so its words come back");
+  const box = (render(base).body.elements as any[]).find((e) => e.tag === "form").elements[0];
+  assert.match(box.label.content, /提交文字/, "the label, still there while typing, says how the words are sent");
+  assert.match(box.label.content, /点选项不会带上/, "and that an option click leaves them behind");
+  assert.ok(
+    !said({ ...base, state: "decided", choice: 1 }).includes('"tag":"form"'),
+    "a settled ask card has no form left to submit",
   );
   assert.match(
     said({ ...base, kind: "notice", state: "closed", options: [], result: "已处理", answer: "清了 3GB" }),
