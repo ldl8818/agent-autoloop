@@ -138,7 +138,8 @@ export function createWorker({
     }
   }
 
-  const originalTurn = (entry: Entry) => ({ ...entry, turn: entry.turn - entry.repairs });
+  /** Entries saved before `originalTurn` was kept only have the count of repairs to go by. */
+  const originalTurn = (entry: Entry) => ({ ...entry, turn: entry.originalTurn ?? entry.turn - entry.repairs });
 
   function discardReceipt(entry: Entry, adapter: Adapter, problem: string, limitedUntil?: string) {
     const original = originalTurn(entry);
@@ -247,6 +248,7 @@ export function createWorker({
     // Repair the message in the same session without repeating the work.
     if (entry.repairs < REPAIRS && seen.session) {
       log(`run ${entry.run}: receipt not readable (${problem}); asking again`);
+      if (entry.repairs === 0) entry.originalTurn = entry.turn;
       entry.repairs += 1;
       entry.resume = seen.session;
       try {

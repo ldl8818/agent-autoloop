@@ -31,6 +31,8 @@ export type Entry = {
   launchedAt?: number;
   finishedAt?: number;
   told?: string;
+  /** The turn that did the work, kept once its receipt is asked for again: stop controls take turn numbers of their own. */
+  originalTurn?: number;
   stopping?: number;
   why?: "cancel" | "timeout" | "finished";
   result?: Result;

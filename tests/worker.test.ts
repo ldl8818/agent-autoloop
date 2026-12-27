@@ -16,7 +16,8 @@
 // A shell replacing itself with the final move must not lose its identity before the exit file is published.
 // A receipt too big for the hub to take is handed in and lost rather than rewritten.
 // A failed or timed-out repair, or one omitting the receipt, must preserve the business outcome and report
-// a quota reset only if the job failed. Cancellation must reap a child
+// a quota reset only if the job failed; one stopped by controls that took turns of their own must not end on one of those
+// turns instead of the first. Cancellation must reap a child
 // ignoring SIGTERM even after restart; adding usage must not turn a missing price into a reported zero.
 // A plugin that can't read what it printed, or gives back nothing, ends the worker, holds the run for ever, counts a run still
 // going as ended, or starts its prompt again in a new session, whether the run ended or vanished; or hands in a session made
@@ -794,6 +795,64 @@ for (const failure of ["exit", "timeout", "unreadable", "empty", "failed-message
       hub.results[0].usage.input,
       failure === "unreadable" ? 3 : ["empty", "failed-message"].includes(failure) ? 2 : 1,
     );
+  });
+}
+
+// Its work goes on outside the process group, and its stop controls take turns of their own until one is confirmed.
+mkdirSync(join(home, "plugins", "controlled"), { recursive: true });
+writeFileSync(
+  join(home, "plugins", "controlled", "agent.ts"),
+  `
+import scripted from "../scripted/agent.ts";
+export default {
+  ...scripted,
+  cancel: (t) => ["/bin/sh", "-c", t.command[1]],
+};`,
+);
+
+for (const hangs of [1, 2]) {
+  test(`repair ${hangs} timing out behind unconfirmed stops still ends on the first turn's own message`, async () => {
+    const hub = fakeHub();
+    let clock = Date.now();
+    const bad = `${FENCE}agent-autoloop\n{ bad\n${FENCE}\n`;
+    const original = said(`controlled-original-${hangs}`, `session=original\n业务已经完成\n${bad}`);
+    const again = said(`controlled-again-${hangs}`, `session=original\n补写的那一轮\n${bad}`);
+    const [work, asked, stops, confirmed] = ["work", "asked", "stops", "confirmed"].map((name) =>
+      join(folder, `controlled-${name}-${hangs}`),
+    );
+    const repair =
+      `echo once >> "${asked}"; if [ "$(wc -l < "${asked}")" -lt ${hangs} ]; then cat "${again}"; ` +
+      `else printf 'session=original\\nEXTERNAL-WORK\\n'; sleep 30; fi`;
+    hub.jobs.push(
+      job({
+        use: "controlled",
+        timeout: 1,
+        command: [
+          `if [ -n "$1" ]; then ${repair}; else echo once >> "${work}"; cat "${original}"; fi`,
+          `echo once >> "${stops}"; printf 'session=original\\nEXTERNAL-WORK\\n'; ` +
+            `if [ -f "${confirmed}" ]; then echo EXTERNAL-OVER; fi; exit 1`,
+        ],
+      }),
+    );
+    const w = worker(hub, { now: () => clock });
+    const lines = (file: string) => (existsSync(file) ? readFileSync(file, "utf8").split("\n").length - 1 : 0);
+    await until(w, async () => {
+      const [entry] = await w.entries();
+      const out = entry && join(entry.dir, `stdout-${1 + hangs}.log`);
+      return !!out && existsSync(out) && readFileSync(out, "utf8").includes("EXTERNAL-WORK");
+    });
+    clock += 61_000;
+    const passing = () => (clock += 1000);
+    await until(w, () => lines(stops) >= 3, passing);
+    assert.equal(hub.results.length, 0, "nothing is handed in before the stop is confirmed");
+    const [entry] = await w.entries();
+    assert.ok(entry.turn > 1 + hangs, "each stop control took a turn");
+    writeFileSync(confirmed, "");
+    await until(w, () => hub.results.length === 1, passing);
+    assert.equal(lines(work), 1);
+    assert.equal(hub.results[0].outcome, "done");
+    assert.equal(hub.results[0].summary, "业务已经完成");
+    assert.ok(hub.results[0].notice[0].text.includes(join(entry.dir, "stdout-1.log")));
   });
 }
 
