@@ -8,13 +8,7 @@
 
 ![Architecture](docs/architecture.en.svg)
 
-The owner can [correct a pending card](docs/protocol.md#更正待答卡片) persistently; later status updates retain the corrected wording.
-
-This local fork's `main` uses the original task flow and upstream Feishu presentation by default, retaining project headings and card numbers. The disabled Solo to Team integration is preserved on `feature/solo-to-team-integration`.
-
-For local sync and upgrade verification, follow the [local fork maintenance rules](AGENTS.md#本地-fork-维护).
-
-Codex background tasks use native session titles in the form `autoloop-中文模块名｜持续目标` (Chinese module and ongoing goal); see [session naming](docs/plugins.md#codex-会话标题).
+This repository is a local fork: upstream plus four small general patches. Codex Desktop session resumption, Feishu presentation, unified diagnostics and the daily brief live in a separate local layer; see [local customizations (Chinese)](docs/本地定制与维护.md) and the [fork maintenance rules](AGENTS.md#本地-fork-维护).
 
 ## What problem does it solve?
 
@@ -122,14 +116,6 @@ External events work the same way once the source is connected. To hand new GitH
 
 Save `rules.json` and `config.json` as UTF-8, with or without a byte order mark (BOM). Rule changes take effect within seconds of saving. Run `agent-autoloop check` to validate, `agent-autoloop check <file>` to validate a draft without touching the running hub, `agent-autoloop rules explain [file]` to see the rules in effect and their next runs (a draft file too), and `agent-autoloop emit <type> --dry-run` to preview who an event would go to (it doesn't contact the hub or write to the log). If you make a mistake, or the file is deleted or can't be read, the hub keeps running the previous valid rules and sends you a card about it.
 
-### Daily runtime brief
-
-This local fork provides `node scripts/runtime-brief.ts <config.json path> <project>...` to summarize current work, completed rounds since Beijing midnight, pending decisions and offline workers. A project matches its exact rule name and the `project-` rule prefix. Completed rounds do not prove business recovery.
-
-Use this command with `use: "command"`, `{ "cron": "0 9 * * *" }` and the `Asia/Shanghai` hub timezone to send a daily brief at 09:00 through the existing channels. Use absolute command arguments. When project fragments manage the local installation, merge the fragment through that registration entry instead of overwriting shared `rules.json`.
-
-The fixed script only reads `GET /v1/state` and returns a notice receipt for the existing worker and channels. It does not call a model, answer cards or perform repairs. Owner credentials remain in the private configuration. Command agents run as the host account; their code defines their behavior, independently of the Codex sandbox.
-
 ### How agents talk back to the hub
 
 The hub asks only one thing of an agent: **put your result in your final message**. When the job is done, a one-line conclusion is enough. To ask you something, the agent appends an `agent-autoloop` block:
@@ -174,8 +160,6 @@ More: [Claude-to-Codex browser handoff](examples/recipes/browser-handoff/README.
 
 ## Plugin ecosystem: swap any of the four sides
 
-An owner request can enter the same workflow through the existing event API. Its contract identifies the goal, deliverable and acceptance criteria; independent evidence identifies the version, location and environment. Delivery and observed business recovery remain separate. Scheduling reuses the hub and existing workers.
-
 Built-in plugins ship with the program and are enabled through configuration. Use `agent-autoloop add <git URL>` for third-party plugins.
 
 | Side | Built in | Setup |
@@ -185,15 +169,9 @@ Built-in plugins ship with the program and are enabled through configuration. Us
 | **Channels**: how cards reach you | [Desktop notifications](plugins/desktop/channel.ts) (on by default), [Feishu](plugins/feishu/channel.ts), [DingTalk / WeCom / Slack / Discord](plugins/webhook/templates.ts) | [Guide](skills/agent-autoloop/SKILL.md#接一个通道) |
 | **Delivery**: CI/CD as a plugin | [`delivery`](plugins/delivery/delivery.ts) | [Guide](skills/agent-autoloop/SKILL.md#交付流水线) |
 
-Custom Feishu decision cards also offer an expandable custom-plan input; the upstream presentation shows its text answer form directly. Submit your own instructions to resume the asking task with your literal text; keyboard dictation can supply the text before you review and submit it. Blank input does not answer a card, and only the first answer takes effect.
-
-Cards in a shared Feishu chat identify the project, task and state in the heading. Custom cards show the brief or outcome first and fold the full evidence. The upstream presentation keeps the full text and visible answer form with the same project heading. See [Feishu card display](docs/protocol.md#飞书卡片展示) for the style setting, project labels and compatibility with existing cards.
-
-On macOS and Linux, Codex can resume the same thread through its owning Desktop server. A busy thread continues automatically once idle; see [session resumption](docs/plugins.md#codex-原会话续接).
-
 **What has been tested:** Claude Code, Codex, and ACP (with the official Codex ACP adapter) have run multi-turn Q&A and session resumption across processes. ZCode has run a question, an answer, and the resumed session. [Agentica](https://github.com/shibing624/agentica) 1.6.1 has run multi-turn Q&A and cross-process session resumption over `use: "acp"`. Feishu has run real delivery, button callbacks, and card updates. The four webhook templates have only been checked against local mock servers, and the GitLab webhook against the payloads in its docs, not a real GitLab. These text channels answer through a link, so `hub.publicUrl` must be reachable from your phone or computer.
 
-**Built-in agent launch settings.** Claude Code keeps its existing `program` gateway support. Codex starts and resumes tasks through the official App Server shared with Desktop; configure model access on that server. Use `wrapper` for trusted project preparation and result verification. See the [lifecycle guide](docs/plugins.md#项目执行包装).
+**Built-in agents through another service.** To send Claude Code or Codex to a third-party model service, or to set environment variables before it starts, write a small script that sets them and starts the program, then put `"program": "/path/to/script"` on the agent. Session resumption and usage reporting still work. See the [guide](skills/agent-autoloop/SKILL.md#接一个-agent).
 
 **Other CLI agents connect in one line.** Set `use: "command"` and pass a command array; `{prompt}` is a single argument, never evaluated as shell code. These commands come from each tool's official docs, and we have not run each of them yet:
 

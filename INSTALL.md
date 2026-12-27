@@ -2,8 +2,6 @@
 
 更正已发待答卡片时，使用[本人更正入口](docs/protocol.md#更正待答卡片)，并核对中台正文、版本及原消息更新。只改通道消息不能持久保存更正。
 
-多个项目共用飞书会话时，按[飞书卡片展示](docs/protocol.md#飞书卡片展示)配置项目名称，或切换上游原版样式；只调整通道展示，不更换接收人或新增监听。
-
 用户请你装好 Agent 自动化中台。先安装，再走一遍提问和继续处理；能自己做的直接做。
 
 ## 安装
@@ -47,7 +45,7 @@ curl -fsSL https://raw.githubusercontent.com/KKKKhazix/agent-autoloop/main/insta
 
 在 macOS 和 Linux 上，`AGENT_AUTOLOOP_HOME` 的相对路径按安装时的工作目录解析。放进 PATH 的链接指向程序的绝对路径。以后换目录运行时，给 `AGENT_AUTOLOOP_HOME` 使用同一目录的绝对路径。
 
-GitHub Issue 轮询和 PR 交付等功能另需已登录的 `gh`，按对应场景说明配置；运行 Agent 也仍需该 Agent 自己的登录或授权。中台在后台启动 Agent，桌面应用里能用的浏览器和电脑操作它不一定用得上（Codex 即使共用 App Server，也需要本轮实际获得相应工具连接）；要它操作网页，照[浏览器接入](docs/plugins.md#浏览器接入)配好，再用后台的启动方式实际跑一次。
+GitHub Issue 轮询和 PR 交付等功能另需已登录的 `gh`，按对应场景说明配置；运行 Agent 也仍需该 Agent 自己的登录或授权。中台在后台启动 Agent，桌面应用里能用的浏览器和电脑操作它不一定用得上（比如 Codex 应用里的 Chrome，后台的 `codex exec` 用不到）；要它操作网页，照[浏览器接入](docs/plugins.md#浏览器接入)配好，再用后台的启动方式实际跑一次。
 
 安装和 `agent-autoloop update` 都装最新的 Release，那是通过了全部检查的版本，`main` 上还没发布的改动要等下一个 Release。
 
@@ -83,10 +81,6 @@ agent-autoloop up
 
 PATH 没有命令时，把 `agent-autoloop` 换成安装器打印的完整路径。临时测试使用假的通知程序或通道，Windows 也不要弹真实通知；不要给已在线的飞书应用再开监听。
 
-Codex 报 `active writer` 时，不要删除锁文件或以新会话完成当作续接通过；按[原会话续接](docs/plugins.md#codex-原会话续接)核对同一会话、上下文和回答去重。
-
-Codex 任务的原生标题可用于识别后台派单；更新后的处理时机与失败提示见[会话命名](docs/plugins.md#codex-会话标题)。
-
 ## 验证
 
 先查看安装和连接情况，再用真实 Agent 跑完整问答：
@@ -104,14 +98,6 @@ Claude 要委托 Codex 处理网页时，可用[浏览器交接模板](examples/
 任务还需要网页操作时，另按[浏览器接入](docs/plugins.md#浏览器接入)用同一后台启动方式核实实际页面和会话接续。`try` 只证明问答流程；中台不自动提供浏览器连接或修改 Agent 的工具配置。需要本人恢复连接、登录或验证时，保留待验收项并交 `ask`，不要反复重跑已完成的业务。
 
 没有安装系统服务时，`doctor` 会显示服务未运行；检查中台、Agent 和桌面通道是否在线即可，不要为了消除这条提示安装真实服务。
-
-macOS 上由其他入口管理服务时，在私有 `config.json` 登记实际的 launchd 服务名：
-
-```json
-"managedServices": { "launchd": ["com.example.hub", "com.example.worker"] }
-```
-
-`doctor` 会逐项只读检查服务是否正在运行；已载入但未运行、未载入或查询失败都会报错。该配置只用于诊断，安装、停止和重启仍由原管理入口负责；不登记时继续检查程序自带的默认服务。
 
 ## 写第一条规则
 

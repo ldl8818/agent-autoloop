@@ -2,10 +2,9 @@
 import { digest } from "./credentials.ts";
 import { add, NOT_DELIVERED, NOT_TRYING, put, ruleNamed, type Draft } from "./draft.ts";
 import { MINUTE } from "./due.ts";
-import { InputError, Conflict, NotFound } from "./errors.ts";
+import { Conflict, InputError, NotFound } from "./errors.ts";
 import { iso, rows, type Row } from "./evolve.ts";
-import { cardView, eventsOf } from "./query.ts";
-import { formatTaskTitle } from "./rules.ts";
+import { cardView } from "./query.ts";
 import { DELIVERY_REF, parseCardCorrection } from "../protocol/validate.ts";
 
 /** Minutes after the first try that a card is sent to a channel again. */
@@ -75,25 +74,11 @@ function nextCard(draft: Draft, channel: string) {
     }
     const attempt = { tries: delivery.tries + 1, first_try_at: firstTry ?? draft.at, not_before: iso(now + MINUTE) };
     put(draft, "deliveries", key, { card_id: card.id, channel, ...attempt });
-    const rule = card.rule ? ruleNamed(draft, card.rule) : undefined;
-    const project = rule?.cwd.split(/[\\/]/u).filter(Boolean).at(-1);
-    const shown = {
+    // The lane lets a channel send the card back to where its matter came from; the card page doesn't get it.
+    return {
       ...cardView(card, draft.env, delivery.ref, draft.rules.channels[channel]?.links === true),
-      ...(project ? { project } : {}),
-      // The lane lets a channel send the card back to where its matter came from; the card page doesn't get it.
       lane: card.lane,
     };
-    // Display metadata must not rewrite a historical card or its answer identity.
-    if (card.kind === "notice" && card.title === card.rule && rule?.title) {
-      return {
-        ...shown,
-        taskTitle: formatTaskTitle(
-          rule.title,
-          eventsOf(draft.view, card.run_id).map((event) => event.subject),
-        ),
-      };
-    }
-    return shown;
   }
   return null;
 }

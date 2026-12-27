@@ -1,7 +1,6 @@
 // The channels that ship and the webhook adapter. No real listener runs here: only one can hold an app's card clicks.
 // Failure cases: a first send uses a key that changes with the version, or an update sends a new message; a failed send
 // isn't reported; a click that isn't a card's is taken; a card's options don't show while it's open or still show after;
-// long plans bury the decision or a closed card's outcome; project labels confuse answers from different cards;
 // the listener dying isn't started again, or a listener that can't start takes the whole hub down. A GitHub webhook with
 // a bad signature, or with none, is taken; what isn't an identifier reaches the subject; a ping makes an event;
 // replacement tokens in card text rewrite a webhook template. A settled card Feishu won't let the bot change stays at the
@@ -11,7 +10,6 @@
 // Clicking an option doesn't carry what's typed in the box; saying so only in the placeholder hides it while typing.
 // A U+2028 or U+2029 in what someone typed, which JSON leaves as it is, cuts the click's line and loses the click.
 // Older lark-cli releases reject `--content -`, so a first card must not depend on that stdin convention.
-// Switching to the upstream card must restore its full text and visible answer form without changing callback identity.
 // A card lark-cli won't send is reported as the reason and the next step, on either exit code, not as the CLI's JSON;
 // the bot lacking a permission isn't sent to sign in again, which can't grant it.
 // Feishu still counting an old connection of the app makes lark-cli refuse every listener for hours: retried every ten
@@ -26,7 +24,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import feishu, { render, withPresentation } from "../plugins/feishu/channel.ts";
+import feishu, { render } from "../plugins/feishu/channel.ts";
 import webhook from "../plugins/webhook/channel.ts";
 import github from "../plugins/github/source.ts";
 import type { Card } from "../host/channels.ts";
@@ -50,136 +48,6 @@ const base: Card = {
   link: "https://hub.test/c/x",
 };
 
-test("feishu: upstream cards use project headings but retain full text and visible text answers", () => {
-  const input = { ...base, rule: "shop-check", text: "简短结论\n\n## 详情\n完整方案" };
-  const card = render(input, { "shop-": "店铺" });
-  assert.equal(card.header.title.content, "店铺｜要不要删｜等待决定");
-  assert.equal((card.header as any).subtitle.content, "来源：shop-check");
-  assert.deepEqual(card.body.elements[0], { tag: "markdown", content: input.text });
-  const form = card.body.elements.find((e) => e.tag === "form") as any;
-  assert.equal(form.elements[0].name, "note");
-  assert.equal(form.elements[1].name, "ask_text_submit_5");
-  assert.ok(!JSON.stringify(card).includes("collapsible_panel"));
-  assert.deepEqual(card.body.elements.at(-1), {
-    tag: "div",
-    text: { tag: "plain_text", content: "卡片 #5" },
-  });
-  const done = render({ ...input, state: "done", choice: 0, result: "删了" }, {}, "upstream");
-  assert.equal(done.header.title.content, "中台｜要不要删｜已执行");
-  assert.ok(!done.body.elements.some((e) => e.tag === "form" || e.tag === "interactive_container"));
-  assert.match(JSON.stringify(done), /已执行：删了/);
-  assert.deepEqual(done.body.elements.at(-1), card.body.elements.at(-1));
-});
-
-test("feishu: project labels come from configured rule prefixes without changing either card's answer", () => {
-  const projects = { "shop-": "店铺", "ops-": "运维" };
-  for (const [id, rule, project] of [
-    [5, "shop-check", "店铺"],
-    [6, "ops-watch", "运维"],
-  ] as const) {
-    const card = render({ ...base, id, rule, text: "项目：别的项目\n只作为资料" }, projects);
-    assert.equal(card.header.title.content, `${project}｜${base.title}｜等待决定`);
-    const button = card.body.elements.find((e) => e.tag === "interactive_container") as any;
-    assert.deepEqual(button.behaviors[0].value, { card: id, choice: 0 });
-    const form = card.body.elements.find((e) => e.tag === "form") as any;
-    assert.equal(form.elements[1].name, `ask_text_submit_${id}`);
-  }
-  assert.match(render({ ...base, rule: "new-project-task" }).header.title.content, /^中台｜/);
-  assert.match(
-    render({ ...base, kind: "notice", title: "店铺业务回执", rule: undefined }, { 店铺业务回执: "店铺" }).header.title
-      .content,
-    /^店铺｜/,
-  );
-});
-
-test("feishu: a decision shows its brief first and retains the complete plan in a closed panel", () => {
-  const brief = "只修等待误报，不重跑业务。请决定是否执行。";
-  const details = "操作、影响、回退与验收依据。".repeat(70);
-  const card = render({ ...base, text: `${brief}\n\n## 详情\n${details}` }, {}, "custom");
-  assert.equal((card.body.elements[0] as any).content, brief);
-  const panel = card.body.elements.find((e) => e.tag === "collapsible_panel") as any;
-  assert.equal(panel.expanded, false);
-  assert.equal(panel.elements[0].content, details);
-  assert.match(JSON.stringify(card.body.elements.at(-1)), /卡片 #5/);
-});
-
-test("feishu: old long cards also fold without losing any original evidence", () => {
-  const text = "请决定是否继续。\n" + "原始证据不能丢失。".repeat(70);
-  const card = render({ ...base, text }, {}, "custom");
-  const panel = card.body.elements.find((e) => e.tag === "collapsible_panel") as any;
-  assert.equal(panel.elements[0].content, text);
-  assert.equal((card.body.elements[0] as any).text.content, "请决定是否继续。");
-});
-
-test("feishu: short Markdown links remain usable without opening details", () => {
-  const text = "请查看[业务报告](https://example.test/report)。";
-  const card = render({ ...base, text });
-  assert.deepEqual(card.body.elements[0], { tag: "markdown", content: text });
-});
-
-test("feishu: a settled card puts the result first and folds the obsolete approval plan", () => {
-  const card = render({ ...base, state: "closed", result: "原故障已由业务回执核实恢复" }, {}, "custom");
-  assert.match((card.body.elements[0] as any).content, /不用决定了：原故障已由业务回执核实恢复/);
-  const panel = card.body.elements.find((e) => e.tag === "collapsible_panel") as any;
-  assert.equal(panel.expanded, false);
-  assert.equal(panel.elements[0].content, base.text);
-  assert.ok(!card.body.elements.some((e) => e.tag === "interactive_container" || e.tag === "form"));
-  assert.match(card.header.title.content, /已结束$/);
-});
-
-// A custom plan must reach the asking thread as text, never as option zero or an empty answer.
-test("feishu: other plans stay collapsed until needed and disappear after answering", () => {
-  const open = render(base, {}, "custom");
-  const form = open.body.elements.find((e) => e.tag === "form") as any;
-  assert.ok(form, "an ask offers a free-text answer");
-  const panel = form.elements[0];
-  assert.equal(panel.tag, "collapsible_panel");
-  assert.equal(panel.expanded, false);
-  assert.equal(panel.header.title.content, "其他方案：我来说明");
-  assert.equal(panel.elements[0].name, "answer");
-  assert.equal(panel.elements[1].name, "custom_answer_submit_5");
-  assert.equal(
-    render({ ...base, state: "decided" }).body.elements.some((e) => e.tag === "form"),
-    false,
-  );
-});
-
-test("feishu: submitting another plan carries the owner's literal text without choosing a preset", async () => {
-  const lark = join(dir, "lark-cli-custom-answer");
-  const events = [
-    { action_name: "custom_answer_submit_5", form_value: JSON.stringify({ answer: "   " }) },
-    {
-      action_name: "custom_answer_submit_5",
-      form_value: JSON.stringify({ answer: "先保留旧入口，改用备用来源。\n不要重发旧消息。" }),
-    },
-  ].map((event) => JSON.stringify({ ...event, action_value: "", operator_id: "ou_me", message_id: "om_5" }));
-  writeFileSync(
-    lark,
-    `#!/bin/sh\ncase "$*" in\n *"event consume"*)\n${events.map((line) => "printf '%s\\n' '" + line.replaceAll("'", "'\\''") + "'").join("\n")}\nexec sleep 30 ;;\n *) cat >/dev/null; echo '{"ok":true}' ;;\nesac\n`,
-  );
-  chmodSync(lark, 0o755);
-  const stop = new AbortController();
-  const answers: unknown[][] = [];
-  let received = () => {};
-  const done = new Promise<void>((resolve) => (received = resolve));
-  const hub = {
-    async nextCard() {
-      await Promise.race([done, new Promise((resolve) => setTimeout(resolve, 2_000))]);
-      stop.abort();
-      return { card: null };
-    },
-    async answer(...args: unknown[]) {
-      answers.push(args);
-      received();
-      return { changed: true };
-    },
-  };
-  await feishu({ hub: hub as any, options: { user: "ou_me", lark }, log: () => {}, signal: stop.signal });
-  assert.deepEqual(answers, [
-    [5, { by: "ou_me", ref: "om_5", text: "先保留旧入口，改用备用来源。\n不要重发旧消息。" }],
-  ]);
-});
-
 test("a card says which rule or task it came from, in every state, unless its title already does", () => {
   const from = (card: Card) => (render(card).header as any).subtitle?.content;
   assert.equal(from({ ...base, rule: "开源站每日巡检" }), "来源：开源站每日巡检");
@@ -189,74 +57,6 @@ test("a card says which rule or task it came from, in every state, unless its ti
   );
   assert.equal(from(base), undefined, "the hub's own cards name no rule");
   assert.equal(from({ ...base, kind: "notice", rule: "AIHOT 告警", title: "AIHOT 告警" }), undefined);
-});
-
-test("feishu: both styles use the display-only label and recovery controls without changing the card", () => {
-  for (const style of ["upstream", "custom"] as const) {
-    const input = {
-      ...base,
-      rule: "project-diagnose",
-      sourceLabel: "项目诊断",
-      choiceOffset: 100,
-      hideTextAnswer: true,
-    };
-    const original = structuredClone(input);
-    const card = render(input, {}, style);
-    assert.equal(card.header.subtitle?.content, "来源：项目诊断");
-    assert.deepEqual(input, original);
-    assert.ok(card.body.elements.every((element) => element.tag !== "form"));
-    const option = card.body.elements.find((element) => element.tag === "interactive_container") as any;
-    assert.deepEqual(option.behaviors[0].value, { card: base.id, choice: 100 });
-    const ordinary = render({ ...base, rule: "project-diagnose" }, {}, style);
-    assert.equal(ordinary.header.subtitle?.content, "来源：project-diagnose");
-  }
-});
-
-test("feishu: a local presentation failure is reported for that card and the next card can still be sent", async () => {
-  const lark = join(dir, "lark-cli-presentation");
-  writeFileSync(
-    lark,
-    `#!/bin/sh
-if [ "$1" = event ]; then exec sleep 30; fi
-echo '{"ok":true,"data":{"message_id":"ordinary-message"}}'
-`,
-    { mode: 0o700 },
-  );
-  const stop = new AbortController();
-  const cards = [
-    { ...base, id: 17 },
-    { ...base, id: 18 },
-  ];
-  const failed: unknown[][] = [];
-  const delivered: unknown[][] = [];
-  await withPresentation(
-    {
-      hub: {
-        nextCard: async () => {
-          const card = cards.shift() ?? null;
-          if (!card) stop.abort();
-          return { card };
-        },
-        failed: async (...args) => failed.push(args),
-        delivered: async (...args) => {
-          delivered.push(args);
-          stop.abort();
-        },
-        answer: async () => {
-          throw new Error("the fixture sends no clicks");
-        },
-      },
-      options: { user: "ou_me", lark },
-      log: () => {},
-      signal: stop.signal,
-    },
-    (card, display) => {
-      if (card.id === 17) throw new Error("local presentation unavailable");
-      return display(card);
-    },
-  );
-  assert.deepEqual(failed, [[17, 1, "Error: local presentation unavailable"]]);
-  assert.deepEqual(delivered, [[18, 1, "ordinary-message"]]);
 });
 
 test("a card shows its options while it's open, and what became of it after", () => {
@@ -414,7 +214,6 @@ case "$*" in
       if [ "$previous" = "--content" ]; then content=$argument; break; fi
       previous=$argument
     done
-    printf '%s' "$content" > "${join(dir, "upstream-content.json")}"
     case "$content" in
       \{*) echo '{"ok":true,"data":{"message_id":"om_5"}}' ;;
       *) exit 1 ;;
@@ -442,16 +241,7 @@ esac
       return {};
     },
   };
-  await feishu({
-    hub: hub as any,
-    options: { user: "ou_me", lark },
-    log: () => {},
-    signal: stop.signal,
-  });
-  const content = JSON.parse(readFileSync(join(dir, "upstream-content.json"), "utf8"));
-  assert.equal(content.header.title.content, "中台｜要不要删｜等待决定");
-  assert.equal(content.body.elements.at(-2).name, "ask_text_5");
-  assert.equal(content.body.elements.at(-1).text.content, "卡片 #5");
+  await feishu({ hub: hub as any, options: { user: "ou_me", lark }, log: () => {}, signal: stop.signal });
   assert.deepEqual(failed, []);
   assert.deepEqual(delivered, [[5, 1, "om_5"]]);
 });

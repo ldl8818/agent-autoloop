@@ -28,150 +28,6 @@ function outcomeOf(card: Card) {
   return card.state === "closed" && card.result ? card.result : null;
 }
 
-/** Labels are display-only; the rule and card number still determine where an answer goes. */
-function projectName(card: Card, projects: Record<string, string>) {
-  // /tell without a rule uses the configured source/task name as its title.
-  const origin = card.rule ?? card.title;
-  const match = Object.entries(projects)
-    .filter(([prefix, name]) => prefix && typeof name === "string" && name.trim() && origin.startsWith(prefix))
-    .sort(([a], [b]) => b.length - a.length)[0];
-  return match?.[1].trim() || card.project || "中台";
-}
-
-function taskTitleOf(card: Card) {
-  if (card.kind === "notice" && card.title === card.rule) {
-    if (card.taskTitle?.trim()) return card.taskTitle.trim();
-  }
-  return card.title;
-}
-
-function headingOf(card: Card, projects: Record<string, string>) {
-  const title = Array.from(
-    taskTitleOf(card)
-      .replace(/^主人[，,：:]\s*/u, "")
-      .split("\n")[0],
-  )
-    .slice(0, 36)
-    .join("");
-  const status =
-    card.state === "open"
-      ? card.kind === "ask"
-        ? "等待决定"
-        : "待处理"
-      : card.state === "decided"
-        ? "等待处理"
-        : card.state === "done"
-          ? "已执行"
-          : card.kind === "ask"
-            ? "已结束"
-            : card.result
-              ? "已结案"
-              : "进度通知";
-  return { title, heading: `${projectName(card, projects)}｜${title}｜${status}` };
-}
-
-function contentOf(card: Card, settled: boolean, title: string) {
-  if (!card.text && title === card.title) return [];
-  const marker = "\n\n## 详情\n";
-  const at = card.text.indexOf(marker);
-  const lead = at < 0 ? card.text : card.text.slice(0, at);
-  const long = lead.length > 200;
-  const preview = long ? Array.from(lead.split("\n")[0]).slice(0, 180).join("") : lead;
-  const original = settled || long ? card.text : at < 0 ? "" : card.text.slice(at + marker.length);
-  const details = (title !== card.title && taskTitleOf(card) === card.title ? `${card.title}\n\n` : "") + original;
-  return [
-    ...(!settled && preview
-      ? [long ? { tag: "div", text: { tag: "plain_text", content: preview } } : { tag: "markdown", content: preview }]
-      : []),
-    ...(details
-      ? [
-          {
-            tag: "collapsible_panel",
-            expanded: false,
-            header: { title: { tag: "plain_text", content: settled ? "查看原始内容" : "查看详情" } },
-            elements: [{ tag: "markdown", content: details }],
-          },
-        ]
-      : []),
-  ];
-}
-
-function standardForm(card: Card) {
-  const notice = card.kind === "notice";
-  // Both forms submit `note`; an ask uses it as the answer, a notice records it when closing the card.
-  return {
-    tag: "form",
-    name: notice ? "handling_note" : `ask_text_${card.id}`,
-    elements: [
-      {
-        tag: "input",
-        name: "note",
-        input_type: "multiline_text",
-        rows: 2,
-        auto_resize: true,
-        max_length: 1000,
-        // The label stays while typing, the placeholder goes: an option click doesn't carry the words, so the label says so.
-        label: {
-          tag: "plain_text",
-          content: notice ? "处理说明（可不填）" : "写了字要点“提交文字”，点选项不会带上写的字",
-        },
-        label_position: "top",
-        placeholder: {
-          tag: "plain_text",
-          content: notice ? "比如：已回复他视频下周发；或：群发广告，不用管" : "选项都不合适，就直接写回答",
-        },
-      },
-      {
-        tag: "button",
-        name: notice ? `handling_note_submit_${card.id}` : `ask_text_submit_${card.id}`,
-        form_action_type: "submit",
-        type: notice ? "primary" : "default",
-        text: { tag: "plain_text", content: notice ? "记录并结案" : "提交文字" },
-      },
-    ],
-  };
-}
-
-function customAskForm(card: Card) {
-  return {
-    tag: "form",
-    name: `custom_answer_${card.id}`,
-    // Forms cannot be nested inside panels; put the panel inside a root-level form.
-    elements: [
-      {
-        tag: "collapsible_panel",
-        expanded: false,
-        header: { title: { tag: "plain_text", content: "其他方案：我来说明" } },
-        elements: [
-          {
-            tag: "input",
-            input_type: "multiline_text",
-            auto_resize: true,
-            max_length: 1000,
-            name: "answer",
-            rows: 3,
-            required: true,
-            placeholder: { tag: "plain_text", content: "写下您的方案，也可用输入法语音转文字，检查后提交" },
-          },
-          {
-            tag: "button",
-            form_action_type: "submit",
-            type: "primary",
-            name: `custom_answer_submit_${card.id}`,
-            text: { tag: "plain_text", content: "按我的说明继续" },
-          },
-        ],
-      },
-    ],
-  };
-}
-
-type PresentationCard = Card & {
-  sourceLabel?: string;
-  choiceOffset?: number;
-  hideTextAnswer?: boolean;
-};
-
 /** What lark-cli said, on one line and short enough for a log, without cutting a character in half. */
 const oneLine = (text: unknown) =>
   fit(
@@ -202,16 +58,8 @@ function explain(where: string, body: any, failure: Error | undefined, printed: 
 }
 
 /** One card, as it looks now: the options while it's open, what became of it after. */
-export function render(
-  card: PresentationCard,
-  projects: Record<string, string> = {},
-  cardStyle: "custom" | "upstream" = "upstream",
-) {
-  const { title, heading } = headingOf(card, projects);
+export function render(card: Card) {
   const outcome = outcomeOf(card);
-  const open = card.state === "open";
-  const notice = card.kind === "notice";
-  const custom = cardStyle === "custom";
   // Each option is a block across the card, its words wrapping: buttons in a row, one line high, cut long options off.
   const option = (label: string, index: number) => ({
     tag: "interactive_container",
@@ -220,49 +68,72 @@ export function render(
     border_color: index === card.recommend ? "blue" : "grey",
     corner_radius: "8px",
     padding: "8px 12px 8px 12px",
-    behaviors: [{ type: "callback", value: { card: card.id, choice: (card.choiceOffset ?? 0) + index } }],
+    behaviors: [{ type: "callback", value: { card: card.id, choice: index } }],
     elements: [{ tag: "div", text: { tag: "plain_text", content: label } }],
   });
-  const afterwards = [
-    ...(outcome ? [{ tag: "markdown", content: `**${outcome}**` }] : []),
-    ...(notice && card.answer
+  const afterwards = outcome ? [{ tag: "markdown", content: `**${outcome}**` }] : [];
+  const noteSaid =
+    card.kind === "notice" && card.answer
       ? [{ tag: "div", text: { tag: "plain_text", content: `处理说明：${card.answer}` } }]
-      : []),
+      : [];
+  const notice = card.kind === "notice";
+  // Both forms submit `note`; an ask uses it as the answer, a notice records it when closing the card.
+  const textForm = [
+    {
+      tag: "form",
+      name: notice ? "handling_note" : `ask_text_${card.id}`,
+      elements: [
+        {
+          tag: "input",
+          name: "note",
+          input_type: "multiline_text",
+          rows: 2,
+          auto_resize: true,
+          max_length: 1000,
+          // The label stays while typing, the placeholder goes: an option click doesn't carry the words, so the label says so.
+          label: {
+            tag: "plain_text",
+            content: notice ? "处理说明（可不填）" : "写了字要点“提交文字”，点选项不会带上写的字",
+          },
+          label_position: "top",
+          placeholder: {
+            tag: "plain_text",
+            content: notice ? "比如：已回复他视频下周发；或：群发广告，不用管" : "选项都不合适，就直接写回答",
+          },
+        },
+        {
+          tag: "button",
+          name: notice ? `handling_note_submit_${card.id}` : `ask_text_submit_${card.id}`,
+          form_action_type: "submit",
+          type: notice ? "primary" : "default",
+          text: { tag: "plain_text", content: notice ? "记录并结案" : "提交文字" },
+        },
+      ],
+    },
   ];
-  const textForm = open && !card.hideTextAnswer ? [custom && !notice ? customAskForm(card) : standardForm(card)] : [];
-  const controls = [
-    ...(notice ? textForm : []),
-    ...(open ? card.options.map(option) : []),
-    ...(notice ? [] : textForm),
-  ];
-  const body = custom
-    ? [...afterwards, ...contentOf(card, !!outcome, title), ...controls]
-    : [...(card.text ? [{ tag: "markdown", content: card.text }] : []), ...(open ? controls : afterwards)];
   return {
     schema: "2.0",
     config: { update_multi: true, enable_forward: false },
     header: {
-      title: { tag: "plain_text", content: heading },
+      title: { tag: "plain_text", content: card.title },
+      // Which rule or task it came from, in every state: cards from many places reach one person.
       ...(card.rule && card.rule !== card.title
-        ? { subtitle: { tag: "plain_text", content: `来源：${card.sourceLabel ?? card.rule}` } }
+        ? { subtitle: { tag: "plain_text", content: `来源：${card.rule}` } }
         : {}),
-      template: open ? "blue" : card.state === "closed" ? "grey" : "green",
+      template: card.state === "open" ? "blue" : card.state === "closed" ? "grey" : "green",
     },
     body: {
-      elements: [...body, { tag: "div", text: { tag: "plain_text", content: `卡片 #${card.id}` } }],
+      elements: [
+        ...(card.text ? [{ tag: "markdown", content: card.text }] : []),
+        ...(card.state === "open"
+          ? [...(notice ? textForm : []), ...card.options.map(option), ...(notice ? [] : textForm)]
+          : [...afterwards, ...noteSaid]),
+      ],
     },
   };
 }
 
-type Render = (card: PresentationCard) => ReturnType<typeof render>;
-type Present = (card: Card, display: Render) => ReturnType<Render> | Promise<ReturnType<Render>>;
-
-export default function feishu(context: ChannelContext) {
-  return withPresentation(context, (card, display) => display(card));
-}
-
-/** Optional local display policy; delivery and callback handling stay in this channel. */
-export async function withPresentation(channel: ChannelContext, present: Present) {
+export default async function feishu(channel: ChannelContext) {
   const { hub, options, log, signal } = channel;
   const program = (options.lark as string | undefined) ?? "lark-cli";
   const lark = async (args: string[], input?: string) => {
@@ -311,19 +182,8 @@ export async function withPresentation(channel: ChannelContext, present: Present
   async function deliver() {
     for await (const card of pendingCards(channel)) {
       await deliverCard(channel, card, async () => {
-        const projects = options.projects;
-        const content = JSON.stringify(
-          await present(card, (shown) =>
-            render(
-              shown,
-              projects && typeof projects === "object" && !Array.isArray(projects)
-                ? (projects as Record<string, string>)
-                : {},
-              options.cardStyle === "custom" ? "custom" : "upstream",
-            ),
-          ),
-        );
         const ref = card.ref;
+        const content = JSON.stringify(render(card));
         if (ref) {
           try {
             await updateMessage(ref, content);
@@ -350,32 +210,34 @@ export async function withPresentation(channel: ChannelContext, present: Present
     const form = safeJson(event.form_value);
     const value = safeJson(event.action_value);
     // A form's submit button can't carry a value, so its name holds the card's number.
-    const action = String(event.action_name ?? "");
-    const textButton = /^(custom_answer|ask_text)_submit_(\d+)$/.exec(action);
-    const noteButton = /^handling_note_submit_(\d+)$/.exec(action);
-    const cardId = textButton
-      ? Number(textButton[2])
-      : Number.isInteger(value?.card)
-        ? value.card
-        : Number(noteButton?.[1]);
+    const named = /^handling_note_submit_(\d+)$/.exec(String(event.action_name ?? ""));
+    const words = /^ask_text_submit_(\d+)$/.exec(String(event.action_name ?? ""));
+    const cardId = Number.isInteger(value?.card)
+      ? value.card
+      : named
+        ? Number(named[1])
+        : words
+          ? Number(words[1])
+          : null;
     if (!Number.isInteger(cardId)) return;
+    const note = typeof form?.note === "string" ? form.note : undefined;
     const given: { choice?: number; by?: string; ref?: string; text?: string } = {
       by: event.operator_id,
       ref: event.message_id,
     };
-    if (textButton) {
-      const text = textButton[1] === "custom_answer" ? form?.answer : form?.note;
-      if (typeof text !== "string" || !text.trim() || text.length > 1000) return;
-      given.text = text;
+    if (words) {
+      // An ask card's text form answers with the words alone; an empty one is no answer at all.
+      if (!note || !note.trim()) return;
+      given.text = note;
     } else {
       // A notice's only option is that it's been handled, so submitting its form picks it.
       const choice = Number.isInteger(value?.choice) ? value.choice : form ? 0 : null;
       if (choice === null) return;
       given.choice = choice;
-      if (typeof form?.note === "string") given.text = form.note;
+      if (note !== undefined) given.text = note;
     }
     const answer = await hub.answer(cardId, given);
-    const how = textButton ? "text submitted" : form ? "note submitted" : "answered";
+    const how = words ? "text submitted" : form ? "note submitted" : "answered";
     log(`card ${cardId}: ${how} by ${event.operator_id}, ${answer.changed ? "counted" : "already settled"}`);
   }
 

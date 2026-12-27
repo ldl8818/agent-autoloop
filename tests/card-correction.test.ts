@@ -91,7 +91,7 @@ test("persistent correction reaches the same messages and survives answer, compl
   hub.finish(next.run, next.token, { outcome: "done", summary: "暂缓已记录" }, at(3));
   const settled = hub.nextCard("chat", at(3))!;
   assert.deepEqual([settled.state, settled.text, settled.ref], ["done", corrected.text, "original-chat-message"]);
-  const rendered = JSON.stringify(render(settled, {}, "upstream"));
+  const rendered = JSON.stringify(render(settled));
   assert(rendered.includes(corrected.text));
   assert(!rendered.includes("configuration"));
   const rebuilt = evolve(empty(), iterateLog(hub.db));

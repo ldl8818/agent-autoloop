@@ -6,8 +6,7 @@
 // longer than Windows starts fails with only "spawn ENAMETOOLONG", which doesn't say what is too long or what to do;
 // checking a running turn repeatedly launches PowerShell, or stopping a recovered turn signals a reused PID; a desktop
 // notice shown from a process with no console puts a console window on the desktop; `add` refuses a Windows path,
-// taking the whole backslashed path for the plugin's name. A machine without CodexSandboxUsers must still prepare a
-// command; a handled lookup failure is not a failed turn.
+// taking the whole backslashed path for the plugin's name.
 import assert from "node:assert/strict";
 import { createHook } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
@@ -721,24 +720,6 @@ test("Windows notification text remains data in PowerShell", { skip: !windows },
   });
 });
 
-test("Windows Codex command preparation works without installing an elevated sandbox", { skip: !windows }, async () => {
-  const contextFile = join(scratch, "context without sandbox.json");
-  writeFileSync(contextFile, '{"answers":[]}');
-  const { default: codex } = await import("../plugins/codex/agent.ts");
-  const command = codex.command({
-    contextFile,
-    folder: scratch,
-    cwd: scratch,
-    prompt: "Read the context.",
-    access: "read",
-    session: "",
-    resume: null,
-    program: process.execPath,
-  });
-  assert.equal(command[0], process.execPath);
-  assert.ok(command.includes("exec"));
-});
-
 /**
  * Visible console windows on the signed-in desktop, sampled for a while. A console-less process that starts one without
  * hiding it gets a window of its own; one started hidden has no window at all, so it never shows up here.
@@ -830,7 +811,7 @@ test(
   { skip: !windows || !!process.env.CI },
   async (t) => {
     const sid = powershell(
-      `try { ([Security.Principal.NTAccount]::new($env:COMPUTERNAME, 'CodexSandboxUsers')).Translate([Security.Principal.SecurityIdentifier]).Value } catch [Security.Principal.IdentityNotMappedException] { exit 0 }`,
+      `try { ([Security.Principal.NTAccount]::new($env:COMPUTERNAME, 'CodexSandboxUsers')).Translate([Security.Principal.SecurityIdentifier]).Value } catch [Security.Principal.IdentityNotMappedException] { }`,
     );
     if (!sid) return t.skip("Codex elevated sandbox is not installed");
     const home = join(scratch, "sandbox-data");

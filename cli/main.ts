@@ -24,7 +24,6 @@ import { privateDirectory } from "../host/files.ts";
 import {
   aboveDesktop,
   installService,
-  managedServiceStatuses,
   leftToSystem,
   removeService,
   restartService,
@@ -287,7 +286,7 @@ async function tryIt() {
   const attempts = attemptsOf(before.runs);
   const { routed, paused } = await client(config.source.key, config)
     .event({ id: `try-${stamp}`, type: "try.start", subject: `#${stamp}` })
-    .catch((error) => fail(plainly(error)));
+    .catch((error) => fail(`连不上中台（${error.message}）：先 agent-autoloop up 或 agent-autoloop service install`));
   if (!routed.length) {
     if (paused?.length) return fail(`试跑规则暂停中：${paused.join("、")}。恢复后再试。`);
     return fail("没有规则接 try.start 事件。检查试跑规则后再试。");
@@ -476,9 +475,7 @@ async function doctor() {
       say(false, (error as Error).message);
     }
   }
-  const managed = managedServiceStatuses(config.managedServices);
-  if (managed) for (const status of managed) say(status.running, status.message);
-  else if (serviceRunning()) say(true, "系统服务在跑");
+  if (serviceRunning()) say(true, "系统服务在跑");
   else if (systemUnit()) say(true, "系统级服务在跑");
   else say(false, "系统服务没在跑：agent-autoloop service install");
   try {
@@ -713,12 +710,6 @@ function plainly(error: any): string {
   } catch {}
   const cause = (error as { cause?: { code?: string; message?: string } }).cause;
   const why = cause?.code ?? cause?.message;
-  if (cause?.code === "EPERM" || cause?.code === "EACCES") {
-    return (
-      `连不上中台 ${url}（${cause.code}）：当前进程的权限或沙箱阻止了连接。` +
-      "请在沙箱外运行 agent-autoloop status 核对服务，再检查该任务的网络权限。"
-    );
-  }
   return (
     `连不上中台 ${url}${why ? `（${why}）` : ""}：中台没在运行，或者刚启动还没好。` +
     "在中台那台电脑上运行 agent-autoloop service install 启动它；刚装好、刚更新的等几秒再试。"

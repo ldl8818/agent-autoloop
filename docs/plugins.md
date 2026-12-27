@@ -35,39 +35,13 @@ node --disable-warning=ExperimentalWarning --test --test-name-pattern='agent-aut
 | `link(session)`              | 可选，打开这个会话的链接。回执写错时，`read` 返回了 `session` 的插件都只重写回执，和有没有链接无关                            |
 | `check(program)`             | 可选，`doctor` 问它这个 Agent 现在能不能用：能用返回 `null`，否则返回下一步怎么做。参数是规则里给它写的 `program`，没写就不传 |
 
-`turn` 一定有的是 `prompt`、`session`、`resume`、`cwd`、`access`、`contextFile`、`folder`，另外五个只有规则里给这个 Agent 写了才有：`model`、`effort`、`tier`、`command`、`program`。`resume` 是这一轮要接回的原会话，新开一轮时是 `null`。`contextFile` 是资料文件，受限 CLI 需要允许读取 `folder`。`program` 是内置插件换成的启动程序，第三方插件用不上，收下也可以不理。`tier` 是服务档位，用的是那个 CLI 自己的叫法，现在只有内置的 Codex 插件用它（传成 App Server 的 `serviceTier`，`priority` 就是 Codex 应用里的 Fast），别的插件收下不理。那五个都按「可能没有」来读，内置插件就是这么写的：`...(turn.model ? ["--model", turn.model] : [])`、`turn.command ?? []`。`read` 要能处理未写完的输出，CLI 真正完成后才返回 `text`。报了 `finished` 后，CLI 自行退出时 `read` 仍会收到实际退出码。过了 30 秒还没退出，接单程序会停掉它，最后一次调用 `read` 时传入退出码 0。`read` 抛错或什么也不返回时，还在跑的接着跑，结束后这一轮算没跑成，留在原会话重派。
+`turn` 一定有的是 `prompt`、`session`、`resume`、`cwd`、`access`、`contextFile`、`folder`，另外五个只有规则里给这个 Agent 写了才有：`model`、`effort`、`tier`、`command`、`program`。`resume` 是这一轮要接回的原会话，新开一轮时是 `null`。`contextFile` 是资料文件，受限 CLI 需要允许读取 `folder`。`program` 是内置插件换成的启动程序，第三方插件用不上，收下也可以不理。`tier` 是服务档位，用的是那个 CLI 自己的叫法，现在只有内置的 Codex 插件用它（传成 `-c service_tier="…"`，`priority` 就是 Codex 应用里的 Fast），别的插件收下不理。那五个都按「可能没有」来读，内置插件就是这么写的：`...(turn.model ? ["--model", turn.model] : [])`、`turn.command ?? []`。`read` 要能处理未写完的输出，CLI 真正完成后才返回 `text`。报了 `finished` 后，CLI 自行退出时 `read` 仍会收到实际退出码。过了 30 秒还没退出，接单程序会停掉它，最后一次调用 `read` 时传入退出码 0。`read` 抛错或什么也不返回时，还在跑的接着跑，结束后这一轮算没跑成，留在原会话重派。
 
 CLI 因为用量到了上限（订阅额度、限流窗口）没跑成时，和 `error` 一起返回 `limitedUntil`：它能再干活的时间，带时区的 ISO 文字。接单程序把它随 `failed` 交给中台，中台到这个时间前不再派活给这个 Agent，排着的事件到点接着派，也不为它开新会话重试；规则里给这个 Agent 写了 `fallback` 的，这期间活交给替补。时间写错的不交。内置的 Claude Code 插件读 `api_error` 为 `usage_limit_reached` 的结果，时间取它之前 `rate_limit_event` 里的 `resetsAt`，没有就按一小时后。内置的 Codex 插件读“You’ve hit your usage limit … try again at …”里的时间：Codex 按本机时区写，当天的只写钟点，没写时间按一小时后。
 
 支持 `resume` 的插件，从 Agent 收下提示词起都要返回 `started: true`，包括运行中和出错之后。否则干到一半断了，也会被当成会话接不上，开新会话把业务重做一遍。返回了 `session` 就要按 `turn.resume` 接回原会话：没跑成的重派和写错回执的重写都靠它；接不回去的 CLI 不要返回 `session`。
 
 `usage` 是这次启动用掉的量。`input` 算全部输入，`cached` 是其中从缓存读的部分；CLI 报的输入不含缓存时（Claude Code、DSH 就是这样），插件把缓存读写加回 `input`，各家才能放在一起比。有的 CLI 只给整个会话累计到现在的数（Codex 的 Token、Claude Code 的费用），这几项放进 `sessionUsage`，同时要返回 `session`。接单程序启动前记下这个会话上次的累计值，结束后相减，和 `usage` 合起来上报；这些记录放在 `~/.agent-autoloop/worker/usage/`，接单程序中途重启也不会多算。
-
-### Codex 会话标题
-
-内置 Codex 插件将任务的原生标题统一为 `autoloop-中文模块名｜持续目标`。模块和目标沿用本机现有的会话命名规则，由执行任务的 Agent 根据业务内容概括；不使用规则 ID、工作区名或卡片编号代替。已有正确中文标题保持稳定，重复命名不叠加前缀。
-
-取得会话编号后，插件先通过本轮 App Server 连接检查原标题；原标题或可信显示标题含中文模块和目标时，规范前缀与分隔符并读回。缺少可用中文标题时，不把内部标识写成正式标题；提示 Agent 在本轮最终答复后附上单行内容的 `autoloop-title` 代码块。宿主在转交中台输出和保存业务回执前剥离该标题块，保留原业务正文和回执；原生聊天历史仍保存模型原文。宿主校验两段中文标题后，通过现有连接调用原生 `thread/read` 和 `thread/name/set` 并读回。只读任务无需在沙箱内建立连接，不扩大业务权限。业务结果与标题先保存，命名失败可在结果重放时单独补写，不重新提交业务；取消控制不触发命名。不批量修改历史会话，原任务下一轮自然执行时处理标题。
-
-`turn.title` 是接单程序从可信规则解析的显示标题；其他 Agent 插件可忽略，不改变现有协议。
-
-### Codex 原会话续接
-
-Codex 新任务和原会话接续均通过官方 `app-server proxy` 接入桌面使用的同一 App Server。新任务调用 `thread/start` 并保存编号，再提交工作；已有任务调用 `thread/resume`，沿同一个 `threadId` 接续。原会话空闲就继续；正在执行就保留回答，收到空闲通知后继续，不另开会话。服务不可用时保留任务及错误，不回退到独立 `codex exec`。
-
-每轮显式传入可信规则的目录和权限；`full` 对应 `danger-full-access`，审批策略始终为 `never`，模型、推理强度和服务档位沿规则。`never` 不会突破 `read`、`edit` 的沙箱限制。是否批准业务由原卡片及规则决定，已有批准不因重试失效，技术权限不扩大业务范围。Claude Code 的启动、权限映射和接续保持原样。
-
-提交前保存请求标识，断线后按原轮次读回，不能确认结果时不重新提交；已完成的回答保存在本机 `worker/codex/`，没有新输入，且没有需要继续处理的已确认失败时，重复启动只重交原回执。已确认的业务失败按中台重试次数续接，可信包装器的验证失败按验证代次续接；都保留原请求和会话身份，取消仍指向当前轮次。失败等待期间合并的新输入按不可变事件编号识别，旧结果读回后只处理剩余工作和新增输入，不能静默结清新请求；断线时仍在跑的原轮次完成后也照此核对，续接时要求合并原轮次的结果和回执。旧格式记录缺少输入身份时，先核对此前轮次的资料；证据不足保留结果与待办，不猜测新旧输入。新会话创建成功后先保存编号，未知的创建结果保留记录；停止只中断本次拥有的轮次。旧版共享接续记录仍可用于升级后的读回和停止。
-
-连接使用随机能力地址保护的一次性本机转接，不增加常驻服务，不删除会话锁，也不重启桌面应用。运行机需有支持该协议的 Codex 和正在运行的官方 App Server；Mac Mini 的0.169.0已验证，其他设备与平台须各自验收。实现依据是 [Codex App Server](https://learn.chatgpt.com/docs/app-server)，接口以本机 CLI 生成的 schema 为准。
-
-### 项目执行包装
-
-可信 Agent 配置可写 `wrapper`，用于在完整的适配器命令前后准备项目和核验结果；接单程序以参数数组调用 `wrapper <适配器程序> <参数…>`，包装器负责执行收到的命令并保留退出码、会话及结果事件。停止控制直接使用适配器，不重跑项目准备或交付。事件正文与卡片回答不能指定包装器。
-
-`program` 仍指定 CLI 程序或透明转发脚本。Codex 的该程序必须支持 `app-server proxy` 与 `login status`；在代理进程里设置变量不会改变已运行服务的模型凭据或工具环境。需要执行前后处理的 Codex 脚本改用 `wrapper`，不要包在二进制代理通道外。该字段可选，不改变未配置它的 Agent；旧版本不识别 `wrapper`，先升级中台和接单程序，再启用配置。
-
-`turn.requestId` 是接单程序给同一轮及回执重写分别提供的稳定标识，重派不改变它。插件在本地进程之外仍有任务时，`read` 返回 `external: true`；确认该任务结束后才返回 `false`。停止和超时都必须确认外部任务已经结束。暂时无法确认时，接单程序保留记录、不提交结束回执，也不占本地执行额度；接单程序把 `external` 报给中台，中台沿用租约机制标记结果未知并通知本人：其他事项照常处理，同组同一事项等结果回来或本人停掉这一轮才再派。已启动的轮次遇到插件加载失败时同样保留记录，不按失败交回。可选的 `cancel(turn)` 只生成停止控制命令，恢复后继续确认原轮次，不能提交业务提示词。确认后，本人停止按 `cancelled` 结案，超时仍按 `failed` 交回。旧插件不受影响，HTTP 协议只多了 `started` 的可选字段 `external`。
 
 没有记录的续接（换了电脑、升级前就有的会话）或累计值变小时，这几项这次不报，不猜；下一次续接恢复正常。其他程序在同一个会话里用掉的量分不出来，比如本人打开链接接着聊，会算进下一次续接。CLI 改成只报单次时，插件要把这几项改回 `usage`，不要靠数字大小去猜。
 
@@ -87,9 +61,29 @@ DeepSeek Harness 有内置 `dsh` 插件，规则里写 `use: "dsh"`，要 0.2.2 
 
 ZCode 有内置 `zcode` 插件，规则里写 `use: "zcode"`。它启动随桌面版安装的 CLI，跑 `zcode -p … --json`，一轮结束后打印一个 JSON 对象：从 `sessionId` 取会话编号，`response` 是最后一条消息，`usage` 里的 `inputTokens`、`outputTokens`、`cacheReadTokens` 是这一轮的 Token；下一轮用 `--resume sess_…` 续接。`access` 映射成它自己的模式：`read`→`plan`、`edit`→`edit`、`full`→`yolo`。Windows 上的 CLI 是 `.cjs` 包，Agent 写 `"program": "路径\\zcode.cjs"`，插件会用 node 启动它；写一个别的可执行文件也可以。规则里的 `model`、`effort` 不起作用，模型和提供方由 ZCode 自己的配置决定；CLI 用 `-p` 返回空时，先在 ZCode 里换一个能用的提供方。只上报 Token，不上报费用；没有可打开的桌面会话链接。
 
+### 项目执行包装
+
+Agent 配置可写 `wrapper`，在完整的适配器命令前后准备项目和核验结果。接单程序以参数数组调用 `wrapper <适配器程序> <参数…>`，包装器负责执行收到的命令，并保留退出码、会话及结果事件。停止控制直接使用适配器，不重跑项目准备或交付。事件正文与卡片回答不能指定包装器。
+
+`program` 仍只指定 CLI 程序或透明转发脚本。两个字段都可选，不影响没配置的 Agent；旧版本不识别 `wrapper`，先升级中台和接单程序，再启用配置。
+
+### 进程组外的任务
+
+有的插件把活交给另一个常驻服务，本地进程结束不代表那边停了。这类插件可以用下面几个可选字段，别的插件不用理：
+
+- `turn.requestId`：同一轮的稳定标识，重派不变；补写回执时另有自己的标识。插件用它找回已提交的请求，避免重复执行业务。
+- `turn.attempt`：第几次派发。`turn.inputIds`：这一轮各事件的固定标识，用来认出重派时新并入的事件。
+- `turn.title`：按规则和工作目录得到的显示标题。`turn.continuation` 是留给可信包装器的续办信息，接单程序不填写。
+- `read` 返回 `external: true`：进程组之外还有任务没结束；确认结束后才返回 `false`。
+- `cancel(turn)`：只生成停止控制命令，这时 `turn.cancel` 为 `true`，不能提交业务提示词。
+
+停止和超时都要确认外部任务已经结束。暂时无法确认时，接单程序保留记录，不提交结束回执，也不占本地执行额度，恢复后只重试停止控制。接单程序把 `external` 报给中台，中台沿用租约机制标记结果未知并通知本人：其他事项照常处理，同组同一事项等结果回来或本人停掉这一轮才再派。确认后，本人停止按 `cancelled` 结案，超时仍按 `failed` 交回。已启动的轮次遇到插件加载失败时同样保留记录，不按失败交回。
+
+本机的 `codex-desktop` 插件使用这组字段，源码在共享中间层，不在本仓库，见[本地定制与维护](本地定制与维护.md#本机共享中间层)。仓库内置的 `codex` 插件与上游相同，仍使用后台 `codex exec`。
+
 ### 浏览器接入
 
-浏览器工具装在运行 Agent 的电脑上，由该 CLI 的工具配置或项目 Skill 提供。Codex 插件使用桌面共用的 App Server；可以使用它已配置的 [MCP 工具](https://developers.openai.com/codex/mcp/)，不能只凭桌面应用能打开网页就认定后台也能访问同一浏览器。
+浏览器工具装在运行 Agent 的电脑上，由该 CLI 的工具配置或项目 Skill 提供。Codex 插件启动的是后台 [`codex exec`](https://developers.openai.com/codex/noninteractive/)；可以使用它已配置的 [MCP 工具](https://developers.openai.com/codex/mcp/)，不能只凭桌面应用能打开网页就认定后台也能访问同一浏览器。
 
 Claude 委托 Codex 的完整规则、Skill 和参数调用脚本见[浏览器交接模板](../examples/recipes/browser-handoff/README.md)。入口命令、目标与允许操作由本人配置；网页助手返回证据和会话编号，主任务负责业务与回执。
 
@@ -121,10 +115,6 @@ Claude 委托 Codex 的完整规则、Skill 和参数调用脚本见[浏览器�
 能收回调的通道要在规则里设置 `answerers`，没设时通道里谁都能回答，`doctor` 会提醒；只能发文字的通道设置 `links: true`，发送 `card.link`。拿到链接的人能回答这张卡片。
 
 通道和中台共用一个 Node 进程，外部调用应异步等待。内置飞书通道的用户查询、发送和更新均异步调用 CLI，发送期间中台仍能接收事件和心跳。
-
-### 飞书本地展示
-
-本地飞书插件可调用安装快照的 `withPresentation(context, present)`。通道把原卡及当前样式的渲染函数交给 `present(card, render)`。本地插件可用渲染副本提供来源名、回调偏移和文字框可见性，也可整理返回的消息结构。保持原卡编号、版本和消息引用。通道沿用原投递、重试和回调检查。某张卡的展示处理失败时，通道报告该卡的失败，继续处理其他卡片。
 
 ## 事件插件
 

@@ -194,9 +194,7 @@ export function createWorker({
       sayOnce(`run ${entry.run}: 本地进程已结束，但尚未确认外部任务已停止；保留记录，仅重试停止控制。`);
       return;
     }
-    if (entry.why === "cancel") {
-      return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
-    }
+    if (entry.why === "cancel") return endWith(entry, { outcome: "cancelled", summary: "已停止", ...known, ...usage });
     if (entry.why === "timeout") {
       const minutes = entry.job.agent.timeout ?? TIMEOUT_MINUTES;
       // Past the grace period with a group that could be neither looked at nor signalled, nothing watched this run stop:

@@ -17,8 +17,6 @@ description: 配置 Agent 自动化中台：加规则、接新的事件插件、
 
 转问已有中台卡片时，用普通消息说明卡片编号、问题、选项和回答命令。没有绑定同一卡片且能随外部回答撤销的正式接口时，不另建聊天客户端的独立待答框；这类框不属于中台通道，飞书回答不会自动清掉它。用户在聊天里回答后，先读回该卡片的状态；仍为 `open` 才提交到原编号，再读回结果。已经回答或结束时报告现有决定，不重复回答、重跑业务或覆盖先前选择。已有独立待答框按客户端正式取消方式清理；工具没有取消能力时，说明限制并请用户跳过旧问题，不把中台完成写成客户端待答框已经撤销。
 
-Codex 的桌面会话占用与忙碌后的自动接续见[原会话续接](../../docs/plugins.md#codex-原会话续接)；验收必须核对原编号和上下文，不以新会话完成替代。
-
 续接会话也只算这次新增的用量。`~/.agent-autoloop/worker/usage/` 存着相减要用的累计值，没有记录的续接（比如删了这个目录）这次不报 Codex 的 Token 和 Claude Code 的费用，下一次恢复正常。本人打开链接在同一个会话里接着聊用掉的量，会算进下一次续接。旧回执不重算。
 
 这里没有网页。用户想要一个页面看全局，就替他写一个：读 `GET /v1/state`，密钥是 `config.json` 的 `owner`，要跟着变化就从状态里的 `seq` 接 `GET /v1/stream?after=<seq>`，请求见 `docs/protocol.md` 的「本人」一节。
@@ -78,11 +76,9 @@ Codex 的桌面会话占用与忙碌后的自动接续见[原会话续接](../..
 
 `access` 默认 `edit`，专用插件翻译成对应 CLI 的权限；`command` 只传参数，不替任意程序限制权限，按该 CLI 文档配置。要完整权限、不审批的话写 `full`，先和用户说清楚。
 
-Codex 新建与接续均使用桌面同一 App Server；项目准备和交付脚本使用 `wrapper`，`program` 只作为 CLI／透明代理入口。配置、权限与升级顺序见 `docs/plugins.md` 的「Codex 原会话续接」和「项目执行包装」。Claude Code 保持原接法。
+每轮前要准备项目、之后要核验结果的，在 Agent 里写 `"wrapper": "脚本的绝对路径"`，见 `docs/plugins.md` 的「项目执行包装」；它和下面只换启动程序的 `program` 分开。
 
-Codex 派单会话的来源标题见 `docs/plugins.md` 的「Codex 会话标题」；原生接口不可用不重跑业务。
-
-内置的 Claude Code、DeepSeek Harness 要走第三方网关、代理，或者启动前要先设好环境变量：写一个小脚本，设好变量再 `exec claude "$@"`（DSH 换成 `dsh`），Agent 里写 `"program": "脚本的绝对路径"`。插件照旧解析输出、续接会话、统计用量，只是启动的是这个脚本；不用改成 `use: "command"`。令牌放在脚本读的文件里，不写进 `rules.json`。接单程序启动 Agent 前会去掉继承来的 `CLAUDE_CODE_*` 变量，要用的写在脚本里。`agent-autoloop doctor` 也用这个脚本检查登录。脚本能读到 `AGENT_AUTOLOOP_RUN`（第几轮）和 `AGENT_AUTOLOOP_CONTEXT`（资料文件），比如按轮次准备工作目录再 `cd` 进去。
+内置的 Claude Code、Codex、DeepSeek Harness 要走第三方网关、代理，或者启动前要先设好环境变量：写一个小脚本，设好变量再 `exec claude "$@"`（Codex、DSH 照此换成 `codex`、`dsh`），Agent 里写 `"program": "脚本的绝对路径"`。插件照旧解析输出、续接会话、统计用量，只是启动的是这个脚本；不用改成 `use: "command"`。令牌放在脚本读的文件里，不写进 `rules.json`。接单程序启动 Agent 前会去掉继承来的 `CLAUDE_CODE_*` 变量，要用的写在脚本里。`agent-autoloop doctor` 也用这个脚本检查登录。脚本能读到 `AGENT_AUTOLOOP_RUN`（第几轮）和 `AGENT_AUTOLOOP_CONTEXT`（资料文件），比如按轮次准备工作目录再 `cd` 进去。
 
 ```json
 "deepseek": { "name": "Claude Code（DeepSeek）", "worker": "my-mac", "use": "claude", "program": "/Users/me/.agent-autoloop/bin/claude-deepseek.sh" }
@@ -120,8 +116,6 @@ Claude 主任务要委托 Codex 操作网页时，从 `examples/recipes/browser-
 ```
 
 同一个飞书应用的卡片点击只能有一个监听，只在一台电脑上跑。重启后日志说“飞书那边还记着这个应用的另一条事件连接”，是飞书还没放开旧连接，可能要几个小时；中台每分钟重试一次，期间卡片点击收不到。`lark-cli event status`、`event stop` 只管本机，管不了飞书那边的旧连接；别的电脑也在跑这个应用的监听就先停掉它。
-上游原版与定制展示的切换、多项目的名称映射、摘要与折叠详情见[飞书卡片展示](../../docs/protocol.md#飞书卡片展示)。样式和项目标签只影响显示，回答仍按原卡片编号核对，不按正文猜项目。
-定制展示的决定卡保留原选项，并在“其他方案：我来说明”中接收自由文字；用户检查输入或语音转文字后点“按我的说明继续”。上游原版使用展开的回答框和“提交文字”。通道只提交 text，不附带 choice；通知的可选处理说明仍使用原结案入口。自由文字不会改变规则给定的 Agent、目录或权限。
 
 **只会发文字的（钉钉、企微的群机器人，Slack、Discord 的 Webhook）**：用 `plugins/webhook/channel.ts`，`config.json` 的通道项写 `"use": "webhook"`、`"platform": "dingtalk"` 和 `"url": "已有的 Webhook 地址"`；平台也可选 `wecom`、`slack`、`discord`。别的平台只要收 JSON POST 也能接：不写 `platform`，写 `url` 和带 `{text}` 的 `body`，比如 Telegram 写 `"url": "https://api.telegram.org/bot<机器人令牌>/sendMessage"`、`"body": { "chat_id": "…", "text": "{text}" }`。`rules.json` 里写 `"links": true`，卡片链接本身就能回答；`config.json` 的 `hub.publicUrl` 要配成手机或电脑能打开的地址。
 
