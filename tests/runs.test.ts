@@ -17,6 +17,8 @@
 // Reloading rules must not combine an old agent with a new folder, or change an already claimed job and its worker.
 // A rule moved to another group counts what it already has going in its old group, so it runs twice at once (issue #362).
 // Rule and agent limits must hold across different subjects and rules, without losing their separate queued work.
+// Work outside its worker's reach is started again on the same matter once nobody reports it, holds up other matters, or
+// keeps its own matter waiting after its result is in or the owner let it go.
 // A card about a failing run hands the owner an agent's whole multi-line error.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -601,6 +603,59 @@ test("work a worker took and stopped reporting while it keeps coming is told onc
   finish(job.run, job.token, { outcome: "done", summary: "其实修好了" }, at(14));
   assert.equal(state(job.run), "done");
   assert.equal(unknown()[0].state, "closed", "the card closes once the result is in");
+});
+
+test("lost work outside its worker keeps its own matter waiting, and nothing else, until it's settled or let go", () => {
+  for (const settled of ["result", "owner"]) {
+    clean();
+    ingest("app", note(1), at(0));
+    const lost = claim("w1", at(0))!;
+    started(lost.run, lost.token, { session: "s1", external: true }, at(0));
+    started(lost.run, lost.token, { session: "s2" }, at(1));
+    started(lost.run, lost.token, { external: false }, at(1));
+    ingest("app", note(1, "more"), at(2));
+    heartbeat("w1", [], at(9));
+    sweep(at(9));
+    assert.equal(state(lost.run), "unknown");
+    const card = told().find((m) => m.key === `run:${lost.run}:unknown`)!;
+    assert.match(card.text, /超过 5 分钟没有回音.*同一事项先等着.*agent-autoloop stop/);
+
+    assert.equal(claim("w1", at(10)), null, "the same matter may still be worked on");
+    ingest("app", note(2), at(10));
+    ingest("app", note(3), at(10));
+    ingest("app", note(4), at(10));
+    const others = [claim("w1", at(10)), claim("w1", at(10)), claim("w1", at(10))];
+    assert.deepEqual(
+      others.map((job) => job?.context.events[0].subject),
+      ["#2", "#3", "#4"],
+      "it takes none of its group's three places",
+    );
+    ingest("ops", alert("elsewhere"), at(10));
+    assert.ok(claim("w2", at(10)), "nor does another group wait");
+    for (const job of others) finish(job!.run, job!.token, { outcome: "done" }, at(11));
+    const seen: number[] = [];
+    for (let job = claim("w1", at(11)); job; job = claim("w1", at(11))) {
+      assert.notEqual(job.context.events[0].subject, "#1");
+      seen.push(job.run);
+      finish(job.run, job.token, { outcome: "done" }, at(11));
+    }
+    assert.ok(seen.length <= 1, "only the other rule's note of the alert was left");
+
+    if (settled === "result") finish(lost.run, lost.token, { outcome: "cancelled" }, at(12));
+    else cancel(lost.run, at(12));
+    assert.equal(state(lost.run), "cancelled");
+    const next = claim("w1", at(12));
+    assert.equal(next?.context.events[0].id, "feedback:1:more");
+  }
+});
+
+test("whether work goes on outside is a boolean or left out, and refused it changes nothing", () => {
+  clean();
+  ingest("app", note(1), at(0));
+  const job = claim("w1", at(0))!;
+  for (const external of [1, "true", null, {}])
+    assert.throws(() => started(job.run, job.token, { session: "s", external }, at(1)), InputError);
+  assert.equal(one<{ session: string | null }>("SELECT session FROM runs WHERE id = ?", [job.run])!.session, null);
 });
 
 test("a worker gone with work in hand keeps the work, is told once each time it goes away, and the card closes when it's back", () => {

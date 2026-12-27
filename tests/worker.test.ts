@@ -27,7 +27,9 @@
 // call is run together with what came before it and counts as work done; an agent out of quota doesn't say until when, or
 // is started again in a new session that fails the same way; a failed turn whose agent won't go, or leaves
 // something holding its output, or closes its output and stays, holds its place until the time limit and loses the real
-// reason. Seeing a final message before a process exits must not hide its failing exit code.
+// reason. Work outside the process group isn't told to the hub, is told every round, or a refusal is retried for ever; a
+// plugin that can't be loaded hands in a launched run as failed while its work may still be going.
+// Seeing a final message before a process exits must not hide its failing exit code.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -506,6 +508,103 @@ test("cancellation cannot report an external turn stopped without its confirmati
       rmSync(retained.dir, { recursive: true, force: true });
     }
   }
+});
+
+test("work outside the process group is told to the hub once, again only if it couldn't be told", async () => {
+  const hub = fakeHub();
+  const held = gate("external-told");
+  hub.jobs.push(
+    job({ use: "scripted", command: [`printf 'session=old\\nTURN-BEGAN\\nEXTERNAL-WORK\\n'; ${held.hold}`] }),
+  );
+  const told = hub.started;
+  let down = 2;
+  hub.started = async (...given) => {
+    if (down-- > 0) throw new Error("network down");
+    return told(...given);
+  };
+  const w = worker(hub);
+  await until(w, () => hub.starts.some((start) => start.external));
+  for (let round = 0; round < 3; round++) await w.tick();
+  assert.deepEqual(
+    hub.starts.map(({ session, link, external }) => ({ session, link, external })),
+    [{ session: "old", link: "app://old", external: true }],
+  );
+  held.open();
+  await until(w, () => hub.results.length === 1);
+});
+
+/** A run already launched by a worker before this one, as its folder has it. */
+function launched(use: string, more: object = {}) {
+  const given = job({ use });
+  const dir = join(home, "worker", "runs", `${given.run}-1`);
+  mkdirSync(dir, { recursive: true });
+  const entry = {
+    run: given.run,
+    token: given.token,
+    attempt: 1,
+    job: given,
+    dir,
+    prompt: "x",
+    turn: 1,
+    session: "old",
+  };
+  writeFileSync(join(dir, "entry.json"), JSON.stringify({ ...entry, resume: null, repairs: 0, ...more }));
+  return { ...given, dir };
+}
+
+test("an unconfirmed stop never told as external is told on the next round, and a refusal is final", async () => {
+  for (const refused of [false, true]) {
+    const hub = fakeHub();
+    const stop = { stopping: 1, why: "cancel", externalStop: true, unconfirmed: Date.now() + 60 * 60_000 };
+    const { run, dir } = launched("scripted", stop);
+    let asked = 0;
+    const told = hub.started;
+    hub.started = async (...given) => {
+      asked += 1;
+      if (asked === 1) throw new Error("network down");
+      if (refused) throw new HubError(401, "这件活不归这个令牌");
+      return told(...given);
+    };
+    const w = worker(hub);
+    for (let round = 0; round < 4; round++) await w.tick();
+    assert.equal(asked, 2);
+    assert.deepEqual(
+      hub.starts.map(({ run, external }) => ({ run, external })),
+      refused ? [] : [{ run, external: true }],
+    );
+    assert.deepEqual(hub.results, []);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a plugin that can't be loaded keeps a launched run, and only one never launched fails", async () => {
+  const hub = fakeHub();
+  const going = launched("comes-back");
+  const stop = { stopping: 1, why: "cancel", externalStop: true, unconfirmed: 1, externalReported: true };
+  const stopping = launched("comes-back", stop);
+  const never = launched("comes-back", { turn: 0 });
+  const w = worker(hub);
+  for (let round = 0; round < 3; round++) await w.tick();
+  assert.deepEqual(
+    hub.results.map(({ run, outcome }) => [run, outcome]),
+    [[never.run, "failed"]],
+  );
+  assert.match(hub.results[0].error, /没有 comes-back 的插件/);
+  assert.deepEqual((await w.entries()).map((entry) => entry.run).sort(), [going.run, stopping.run].sort());
+  assert.ok(hub.claims.at(-1).running.includes(going.run), "still in hand, so the hub goes on holding it");
+  assert.ok(!hub.claims.at(-1).running.includes(stopping.run));
+
+  mkdirSync(join(home, "plugins", "comes-back"), { recursive: true });
+  writeFileSync(
+    join(home, "plugins", "comes-back", "agent.ts"),
+    `export default { command: () => ["true"], read: (text) => ({ text, session: "old", started: true }) };`,
+  );
+  writeFileSync(join(going.dir, "stdout-1.log"), "其实做好了");
+  writeFileSync(join(going.dir, "exit-1"), "0");
+  await until(w, () => hub.results.length === 2);
+  assert.deepEqual([hub.results[1].run, hub.results[1].outcome], [going.run, "done"]);
+  assert.equal((await w.entries())[0].run, stopping.run, "its stop is still unconfirmed");
+  rmSync(stopping.dir, { recursive: true, force: true });
 });
 
 test("cancellation waits for a child ignoring SIGTERM, including after worker restart", async () => {

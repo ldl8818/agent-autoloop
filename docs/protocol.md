@@ -155,7 +155,7 @@ GET /v1/events/34                  Authorization: Bearer <来源的密钥>
 | ----------- | ------------------------------------------------------------------------------------------ |
 | `queued`    | 排队；`attempts` 大于 0 时是没跑成、等重试                                                 |
 | `claimed`   | 接单程序领走了，在跑                                                                       |
-| `unknown`   | 接单程序 5 分钟没报这一轮，不确定还在不在跑；之后交的结果照样收，除非本人已经停掉它        |
+| `unknown`   | 接单程序 5 分钟没报这一轮，不确定还在不在跑；之后交的结果照样收，除非本人已经停掉它。报过 `external` 的，结果回来或本人停掉前同组同一事项不再派活 |
 | `done`      | 做成了                                                                                     |
 | `nothing`   | 看过了，没事可做                                                                           |
 | `cancelled` | 结束了，没做成：连续 10 次没跑成不再重试、规则删掉了（`summary` 写明是哪种），或本人停掉的 |
@@ -220,10 +220,12 @@ GET /v1/work?claim=<这次领活的编号>&wait=50&running=7,8&capacity=1    Aut
 ```
 
 ```
-POST /v1/runs/12/started   Authorization: Bearer <token>   { "session": "…", "link": "claude://…" }
+POST /v1/runs/12/started   Authorization: Bearer <token>   { "session": "…", "link": "claude://…", "external": true }
 POST /v1/runs/12/result    Authorization: Bearer <token>   Result
 → 200 { "rejected": [{ "card": 9, "reason": "不在本轮核对范围" }] }
 ```
+
+`external` 可选，表示这一轮有接单程序进程组之外的任务。报过一次 `true` 就一直算，之后不写或写 `false` 都不清除。它只在这一轮变成 `unknown` 后起作用：不占同组名额，但同组同一事项等到结果回来或本人停掉这一轮才再派；没报过的轮次不受影响。
 
 ```jsonc
 // Result

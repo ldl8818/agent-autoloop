@@ -316,6 +316,9 @@
         "link": {
           "type": "string",
           "maxLength": 500
+        },
+        "external": {
+          "type": "boolean"
         }
       },
       "required": [],

@@ -30,7 +30,10 @@ function sweep(draft: Draft) {
       if (now <= until) continue;
       put(draft, "runs", run.id, { state: "unknown" });
       const agent = configuration(draft.view, run.rules_version).agents[run.agent].name;
-      const words = `交给 ${agent} 后超过 5 分钟没有回音，不确定做没做完；后续新任务照常处理。`;
+      const next = run.external
+        ? `它的活在接单程序之外，可能还在做：同一事项先等着，结果回来或你停掉这一轮（agent-autoloop stop ${run.id}）后再派；其他任务照常处理。`
+        : "后续新任务照常处理。";
+      const words = `交给 ${agent} 后超过 5 分钟没有回音，不确定做没做完；${next}`;
       notify(draft, `run:${run.id}:unknown`, run.rule, words, threadOf(run));
     }
     if (!offline || now <= offline.until) continue;

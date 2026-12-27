@@ -127,6 +127,13 @@ function claimNext(draft: Draft, worker: string, claim: string) {
   const byGroup = Map.groupBy(claimed, (run) => run.grp);
   const byRule = Map.groupBy(claimed, (run) => run.rule);
   const byAgent = Map.groupBy(claimed, (run) => run.agent);
+  // Work outside its worker's reach may still be going when nobody reports it. It takes no place in the group's count, but
+  // its own matter waits until its result is in or the owner lets it go. Read only once there's a run it could hold back.
+  let outside: Row[] | undefined;
+  const heldOutside = (run: Row) =>
+    (outside ??= rows(draft.view, "runs", { state: "unknown", external: 1 })).some(
+      (other) => other.grp === run.grp && other.lane === run.lane,
+    );
   const groupLimit = (group: string) => draft.rules.rules.find((rule) => rule.group === group)?.parallel ?? 1;
   const claimable = (run: Row) => {
     if (run.state !== "queued") return false;
@@ -141,7 +148,8 @@ function claimNext(draft: Draft, worker: string, claim: string) {
       !group.some((other) => other.lane === run.lane) &&
       group.length < groupLimit(run.grp) &&
       (rule.maxActive === undefined || (byRule.get(run.rule)?.length ?? 0) < rule.maxActive) &&
-      (agentLimit === undefined || (byAgent.get(agent)?.length ?? 0) < agentLimit)
+      (agentLimit === undefined || (byAgent.get(agent)?.length ?? 0) < agentLimit) &&
+      !heldOutside(run)
     );
   };
   // The same claim again means the answer got lost: it gets back the run it already has.
@@ -448,14 +456,21 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
 export const runInputs = {
   claimNext,
   started(draft: Draft, id: number, token: string, given: Row) {
-    const { session, link } = given ?? {};
+    const { session, link, external } = given ?? {};
     for (const [field, value] of Object.entries({ session, link })) {
       if (value !== undefined && (typeof value !== "string" || [...value].length > 500)) {
         throw new InputError(`${field} 要是 500 字以内的文字`);
       }
     }
+    if (external !== undefined && typeof external !== "boolean") throw new InputError("external 要是 true 或 false");
     const run = heldRun(draft, id, token, ["claimed"]);
-    put(draft, "runs", id, { session: session ?? run.session, link: link ?? run.link, seen_at: draft.at });
+    put(draft, "runs", id, {
+      session: session ?? run.session,
+      link: link ?? run.link,
+      seen_at: draft.at,
+      // Once said it stays: a later report that leaves it out doesn't mean that work has ended.
+      ...(external && { external: 1 }),
+    });
   },
   finish,
   cancel(draft: Draft, id: number) {

@@ -261,13 +261,31 @@ export function createWorker({
     discardReceipt(entry, adapter, problem);
   }
 
+  /** A run being stopped is past where it's told as started, and the hub has to know before it loses sight of it. */
+  async function reportExternal(entry: Entry) {
+    try {
+      await hub.started(entry.run, entry.token, { external: true });
+    } catch (error) {
+      sayOnce(`run ${entry.run}: couldn't say it has work outside: ${error}`);
+      // One it refuses isn't this worker's to report any more; anything else is tried again next round.
+      if (!(error instanceof HubError) || error.status < 400 || error.status >= 500) return;
+    }
+    entry.externalReported = true;
+    save(entry);
+  }
+
   /** Looks at a run in hand: still going, to be stopped, or ended. */
   async function check(entry: Entry) {
     if (entry.result) return;
+    if (entry.externalStop && !entry.externalReported) await reportExternal(entry);
     let adapter: Adapter;
     try {
       adapter = await adapterFor(entry.job.agent.use);
     } catch (error) {
+      // Without its plugin nothing can say whether what was launched has ended, and `failed` would let it be done again.
+      if (entry.turn > 0 || entry.externalStop || entry.unconfirmed !== undefined) {
+        return sayOnce(`run ${entry.run}: 插件加载失败，保留这一轮，不提交结果：${error}`);
+      }
       return endWith(entry, { outcome: "failed", error: fit(String((error as Error).message), 500) });
     }
     if (entry.unconfirmed !== undefined) {
@@ -328,10 +346,15 @@ export function createWorker({
       save(entry);
     }
     const session = seen.session ?? madeUp(entry, adapter, seen);
-    if (session && session !== entry.told) {
+    const external = seen.external === true && !entry.externalReported;
+    if ((session && session !== entry.told) || external) {
       try {
-        await hub.started(entry.run, entry.token, { session, ...(adapter.link && { link: adapter.link(session) }) });
-        entry.told = session;
+        await hub.started(entry.run, entry.token, {
+          ...(session && { session, ...(adapter.link && { link: adapter.link(session) }) }),
+          ...(external && { external }),
+        });
+        if (session) entry.told = session;
+        if (external) entry.externalReported = true;
         save(entry);
       } catch (error) {
         log(`run ${entry.run}: couldn't say it started: ${error}`);

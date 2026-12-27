@@ -50,6 +50,8 @@ export function invariants(current: View, log: Fact[], before?: Snapshot) {
   assert.equal(new Set(events.map((e) => JSON.stringify([e.source, e.key]))).size, events.length, "重复事件");
   const held = runs.filter((r) => r.state === "claimed");
   assert.equal(new Set(held.map((r) => JSON.stringify([r.grp, r.lane]))).size, held.length, "同一事项同时领了两轮");
+  for (const lost of runs.filter((r) => r.state === "unknown" && r.external))
+    assert.ok(!held.some((r) => r.grp === lost.grp && r.lane === lost.lane), "外部任务没有结果，同一事项又领了一轮");
   for (const group of new Set(held.map((r) => r.grp)))
     assert.ok(
       held.filter((r) => r.grp === group).length <=

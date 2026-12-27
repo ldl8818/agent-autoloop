@@ -36,6 +36,8 @@ export type Entry = {
   result?: Result;
   unconfirmed?: number;
   externalStop?: boolean;
+  /** The hub knows this run has work outside its process group, or no longer takes word of it. */
+  externalReported?: boolean;
 };
 const entryFile = (dir: string) => path.join(dir, "entry.json");
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";

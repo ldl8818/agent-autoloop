@@ -1,5 +1,7 @@
 // A Desktop-loaded thread must resume through its owning server, retaining its identity and history.
 // A failed resume must not authorize a fresh session; work already started must never be submitted again.
+// An original turn still going when it's read back must not settle inputs merged into the retry: they get a turn of their
+// own that also owes the first one's result and receipt, unless that one failed or the retry was told to stop.
 // Windows needs the same npm-style executable shim as an installed CLI; it cannot spawn a shebang script directly.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -55,6 +57,18 @@ async function fixture(mode = "locked") {
   let finish: (() => void) | undefined;
   let release = () => {};
   let savedTurn: any;
+  let latest: (value: object) => void = () => {};
+  /** Ends the turn in hand over whichever connection is open now. */
+  const complete = (text?: string, status = "completed") => {
+    savedTurn.status = status;
+    const place = { threadId: "original", turnId: savedTurn.id };
+    if (text !== undefined) {
+      const item = { type: "agentMessage", text };
+      savedTurn.items.push(item);
+      latest({ method: "item/completed", params: { ...place, item } });
+    }
+    latest({ method: "turn/completed", params: { threadId: "original", turn: { id: savedTurn.id, status } } });
+  };
   const sockets = new Set<Duplex>();
   const server = createServer();
   server.on("upgrade", (request, socket) => {
@@ -80,6 +94,7 @@ async function fixture(mode = "locked") {
           : Buffer.from([129, 126, body.length >> 8, body.length & 255]);
       socket.write(Buffer.concat([header, body]));
     };
+    latest = send;
     let buffer = Buffer.alloc(0);
     socket.on("data", (data: Buffer) => {
       buffer = Buffer.concat([buffer, data]);
@@ -195,13 +210,16 @@ async function fixture(mode = "locked") {
           if (mode.startsWith("drop-")) socket.destroy();
           else if (
             mode !== "cancel" &&
+            !mode.startsWith("merge") &&
             (!["new-correction", "recovered-new-input"].includes(mode) || savedTurn.id === "own")
           )
             finish();
         }
         if (message.method === "turn/interrupt") {
-          savedTurn.status = "interrupted";
           reply({});
+          // It had already finished by the time the interrupt got there.
+          if (mode === "merge-late-stop") return complete("甲做好了");
+          savedTurn.status = "interrupted";
           send({
             method: "turn/completed",
             params: { threadId: "original", turn: { id: savedTurn.id, status: "interrupted" } },
@@ -216,7 +234,8 @@ async function fixture(mode = "locked") {
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const port = (server.address() as { port: number }).port;
-  const program = join(home, `codex-${mode}.cjs`);
+  // Named apart: a program written over would send an earlier fixture's client to this server.
+  const program = join(home, `codex-${mode}-${randomUUID()}.cjs`);
   writeFileSync(
     program,
     `#!/usr/bin/env node
@@ -254,7 +273,7 @@ if (process.argv[2] === "app-server") {
     inputIds: ['["local","original-event"]'],
   });
   const [command, args] = commandLine(argv);
-  const children: ReturnType<typeof spawn>[] = [];
+  const launched: { child: ReturnType<typeof spawn>; done: Promise<unknown> }[] = [];
   const launch = (overrides?: number | object) => {
     const nextArgs = [...args];
     if (overrides) {
@@ -263,7 +282,6 @@ if (process.argv[2] === "app-server") {
       nextArgs[nextArgs.length - 1] = JSON.stringify(request);
     }
     const child = spawn(command, nextArgs, { cwd: home });
-    children.push(child);
     let stdout = "",
       stderr = "";
     child.stdout!.on("data", (chunk) => (stdout += chunk));
@@ -271,6 +289,7 @@ if (process.argv[2] === "app-server") {
     const done = new Promise<{ code: number | null; out: string; err: string }>((resolve) =>
       child.on("close", (code) => resolve({ code, out: stdout, err: stderr })),
     );
+    launched.push({ child, done });
     return { child, done };
   };
   const { child, done } = launch();
@@ -285,12 +304,14 @@ if (process.argv[2] === "app-server") {
         .digest("hex") + ".json",
     ),
     release: () => release(),
+    complete,
     child,
     done,
     again: launch,
     async close() {
-      for (const child of children) child.kill();
+      for (const { child } of launched) child.kill("SIGKILL");
       for (const socket of sockets) socket.destroy();
+      await Promise.all(launched.map(({ done }) => done));
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
@@ -640,6 +661,160 @@ test("Codex cancellation interrupts its own shared turn", { skip: process.platfo
       [{ threadId: "original", turnId: "own" }],
     );
     assert.equal(f.calls.filter((x) => x.method === "turn/start").length, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+const ORIGINAL = '["local","original-event"]';
+const ADDED = '["answer","new-answer"]';
+/** The first launch is gone with its turn still going, and a retry holding one more input has read that turn back. */
+async function recovering(mode: string, change?: (receipt: any) => void) {
+  const f = await fixture(mode);
+  const count = (method: string) => f.calls.filter((x) => x.method === method).length;
+  const until = async (what: string, done: () => boolean) => {
+    const deadline = Date.now() + 10_000;
+    while (!done()) {
+      assert.ok(Date.now() < deadline, what);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
+  const receipt = () => JSON.parse(readFileSync(f.receiptFile, "utf8"));
+  try {
+    await until("the original turn starts", () => count("turn/start") === 1 && !!receipt().turnId);
+    f.child.kill("SIGKILL");
+    await f.done;
+    if (change) {
+      const saved = receipt();
+      change(saved);
+      writeFileSync(f.receiptFile, JSON.stringify(saved));
+    }
+    const retry = f.again({ attempt: 2, inputIds: [ORIGINAL, ADDED] });
+    await until("the original turn is read back", () => count("thread/turns/list") === 1);
+    const starts = () => f.calls.filter((x) => x.method === "turn/start");
+    return { f, retry, until, receipt, starts, promptOf: (n: number) => starts()[n].params.input[0].text as string };
+  } catch (error) {
+    await f.close();
+    throw error;
+  }
+}
+const posix = { skip: process.platform === "win32" };
+
+test("inputs merged while the original turn was going get a turn that also owes its receipt", posix, async () => {
+  const { f, retry, until, receipt, starts, promptOf } = await recovering("merge");
+  try {
+    const ask = { ask: [{ title: "要不要上线", text: "甲", options: ["上线", "不上"] }] };
+    const first = `甲做好了\n\n\`\`\`agent-autoloop\n${JSON.stringify(ask)}\n\`\`\``;
+    f.complete(first);
+    await until("the new input is submitted", () => starts().length === 2);
+    assert.match(promptOf(1), /保留并合并原轮次的结果及未结算回执（包括提问、通知、复查）/);
+    assert.match(promptOf(1), /不重做已完成业务，只补充处理/);
+    assert.ok(promptOf(1).includes(JSON.stringify(first)), "the first result goes along, receipt and all");
+    assert.ok(promptOf(1).endsWith(JSON.stringify([ADDED])), "only what's new is named as new");
+    assert.notEqual(starts()[1].params.clientUserMessageId, starts()[0].params.clientUserMessageId);
+    assert.equal(receipt().prior.text, first, "kept until merged");
+
+    f.complete("甲和乙都做好了");
+    const r = await retry.done;
+    const reading = codex.read(r.out, r.code, r.err);
+    assert.equal(reading.error, undefined);
+    assert.deepEqual([reading.text, reading.session, reading.external], ["甲和乙都做好了", "original", false]);
+    assert.deepEqual(receipt().inputs, [ORIGINAL, ADDED]);
+    assert.equal(receipt().prior, undefined);
+    const replay = await f.again({ attempt: 2, inputIds: [ORIGINAL, ADDED] }).done;
+    assert.equal(codex.read(replay.out, replay.code, replay.err).text, "甲和乙都做好了");
+    assert.equal(starts().length, 2);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a merging turn that says nothing doesn't pass off the first result, and is tried again", posix, async () => {
+  const { f, retry, until, starts, promptOf } = await recovering("merge");
+  try {
+    f.complete("甲做好了");
+    await until("the new input is submitted", () => starts().length === 2);
+    f.complete();
+    const r = await retry.done;
+    const reading = codex.read(r.out, r.code, r.err);
+    assert.ok(reading.error);
+    assert.ok(!reading.text);
+    const next = f.again({ attempt: 3, inputIds: [ORIGINAL, ADDED] });
+    await until("it is tried again", () => starts().length === 3);
+    assert.ok(promptOf(2).includes(JSON.stringify("甲做好了")));
+    assert.ok(promptOf(2).endsWith(JSON.stringify([ADDED])));
+    f.complete("都做好了");
+    const last = await next.done;
+    assert.equal(codex.read(last.out, last.code, last.err).text, "都做好了");
+  } finally {
+    await f.close();
+  }
+});
+
+test("a recovered turn with nothing new to add ends on its own result", posix, async () => {
+  const { f, retry, starts } = await recovering("merge", (receipt) => receipt.inputs.push(ADDED));
+  try {
+    f.complete("甲做好了");
+    const r = await retry.done;
+    assert.equal(codex.read(r.out, r.code, r.err).text, "甲做好了");
+    assert.equal(starts().length, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a recovered turn that fails goes back to the hub instead of running again on the spot", posix, async () => {
+  for (const [text, status] of [
+    [undefined, "failed"],
+    ["没跑成：数据库连不上", "completed"],
+  ] as const) {
+    const { f, retry, until, starts, promptOf } = await recovering("merge");
+    try {
+      f.complete(text, status);
+      const r = await retry.done;
+      const reading = codex.read(r.out, r.code, r.err);
+      if (status === "failed") assert.match(reading.error!, /没有完成/);
+      else assert.equal(reading.text, text);
+      assert.equal(reading.external, false);
+      assert.equal(starts().length, 1, "the hub decides when to try again");
+      f.again({ attempt: 3, inputIds: [ORIGINAL, ADDED] });
+      await until("the hub's next attempt goes on", () => starts().length === 2);
+      if (status === "completed") assert.match(promptOf(1), /new-answer/);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+test("a retry told to stop submits nothing more, and the next one still owes both", posix, async () => {
+  const { f, retry, until, receipt, starts, promptOf } = await recovering("merge-late-stop");
+  try {
+    retry.child.kill("SIGTERM");
+    const r = await retry.done;
+    const reading = codex.read(r.out, r.code, r.err);
+    assert.match(reading.error!, /已停止/);
+    assert.equal(reading.text, undefined, "the first result alone must not settle the new input");
+    assert.equal(reading.external, false);
+    assert.equal(starts().length, 1);
+    assert.deepEqual([receipt().status, receipt().inputs], ["completed", [ORIGINAL]]);
+    f.again({ attempt: 3, inputIds: [ORIGINAL, ADDED] });
+    await until("the next attempt takes it up", () => starts().length === 2);
+    assert.ok(promptOf(1).includes(JSON.stringify("甲做好了")));
+    assert.ok(promptOf(1).endsWith(JSON.stringify([ADDED])));
+  } finally {
+    await f.close();
+  }
+});
+
+test("a recovered turn whose record names no inputs is not settled on a guess", posix, async () => {
+  const { f, retry, starts } = await recovering("merge", (receipt) => delete receipt.inputs);
+  try {
+    f.complete("甲做好了");
+    const r = await retry.done;
+    const reading = codex.read(r.out, r.code, r.err);
+    assert.match(reading.error!, /缺少输入身份/);
+    assert.equal(reading.text, undefined);
+    assert.equal(starts().length, 1);
   } finally {
     await f.close();
   }

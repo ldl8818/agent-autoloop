@@ -50,6 +50,8 @@ export function simulate(seed = 0x5eed, steps = 200000) {
         );
         world.alarm();
         const job = world.call("claimNext", worker, claim);
+        // Some work goes on outside its worker. Picked by number, so older seeds keep their schedules.
+        if (job && job.run % 3 === 0) world.call("started", job.run, job.token, { external: true });
         if (op === 4 && job) {
           faults.lost++;
           const again = world.call("claimNext", worker, claim);

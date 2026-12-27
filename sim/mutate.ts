@@ -12,6 +12,7 @@ const edits: [string, string, string, string][] = [
   ["resume-after-stop", "runs.ts", 'last?.state !== "cancelled" && ', ""],
   ["group-capacity", "runs.ts", "group.length <", "0 <"],
   ["lane-exclusion", "runs.ts", "!group.some((other) => other.lane === run.lane)", "true"],
+  ["external-lane", "runs.ts", "!heldOutside(run)", "true"],
   ["worker-boundary", "runs.ts", "!agents.includes(agent)", "false"],
   ["retry-delay", "runs.ts", "5 * MINUTE * 2 ** (attempts - 1)", "0 * MINUTE * 2 ** (attempts - 1)"],
   [

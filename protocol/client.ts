@@ -39,7 +39,7 @@ export function hubClient(url: string, key: string, { signal }: { signal?: Abort
       const query = { claim, wait: String(wait), running: running.join(","), capacity: capacity ? "1" : "0" };
       return call("GET", `/v1/work?${new URLSearchParams(query)}`, { timeout: wait + 30 });
     },
-    started: (run: number, token: string, body: { session?: string; link?: string }) =>
+    started: (run: number, token: string, body: { session?: string; link?: string; external?: boolean }) =>
       call("POST", `/v1/runs/${run}/started`, { token, body }),
     result: (run: number, token: string, body: unknown) => call("POST", `/v1/runs/${run}/result`, { token, body }),
     // The channel's door.

@@ -1,4 +1,5 @@
 // A local proxy exiting cannot mark a remote turn stopped; pending cancellation must survive and not block other work.
+// The same matter must not start again beside a remote turn that may still be going, nor wait once that one is settled.
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -32,12 +33,21 @@ writeFileSync(
     },
     rules: [
       { name: "remote", when: { source: "app", types: ["remote"] }, to: "remote", cwd: home, prompt: "work" },
+      {
+        name: "matter",
+        when: { source: "app", types: ["matter"] },
+        to: "remote",
+        cwd: home,
+        prompt: "work",
+        parallel: 2,
+      },
       { name: "other", when: { source: "app", types: ["other"] }, to: "plain", cwd: home, prompt: "other" },
     ],
   }),
 );
 const hub = await import("./hub.ts");
 const { createWorker } = await import("../worker/worker.ts");
+const { HubError } = await import("../protocol/client.ts");
 
 test(
   "the real kernel keeps an unconfirmed external cancellation unknown until its stop is read back",
@@ -181,5 +191,99 @@ test(
         .filter((line) => line === "business").length,
       before + 1,
     );
+  },
+);
+
+test(
+  "the same matter waits for a lost external turn, and goes on once its stop is read back or the owner lets it go",
+  { skip: process.platform === "win32" },
+  async () => {
+    let clock = Date.now() + 48 * 60 * 60_000;
+    const runOf = (id: number) => hub.stateOf(clock).runs.find((entry: any) => entry.id === id)!;
+    for (const left of hub.stateOf(clock).runs.filter((entry: any) => entry.state === "queued"))
+      hub.cancel(left.id, clock);
+    const worker = createWorker({
+      name: "test",
+      wait: 0,
+      capacity: 1,
+      now: () => clock,
+      hub: {
+        work: async (query) => {
+          hub.heartbeat("test", query.running, clock);
+          return {
+            job: query.capacity ? hub.claimNext("test", query.claim, clock) : null,
+            cancel: hub.cancels("test"),
+          };
+        },
+        started: async (run, token, body) => hub.started(run, token, body, clock),
+        result: async (run, token, body) => {
+          try {
+            return hub.finish(run, token, body, clock);
+          } catch (error) {
+            // What the HTTP door answers once the owner has let the run go.
+            throw new HubError(401, String(error));
+          }
+        },
+      },
+    });
+    const until = async (what: string, predicate: () => boolean | Promise<boolean>) => {
+      const deadline = Date.now() + 10_000;
+      while (!(await predicate())) {
+        assert.ok(Date.now() < deadline, what);
+        await worker.tick();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+    const business = () =>
+      readFileSync(calls, "utf8")
+        .split("\n")
+        .filter((line) => line === "business").length;
+    const entryOf = async (run: number) => (await worker.entries()).find((entry) => entry.run === run);
+    const runFor = (event: number) =>
+      hub.stateOf(clock).runs.findLast((entry: any) => entry.rule === "matter" && entry.state === "queued") ??
+      assert.fail(`event ${event} has no queued run`);
+
+    for (const settled of ["result", "owner"]) {
+      rmSync(available, { force: true });
+      const before = business();
+      hub.ingest("app", { id: `${settled}-1`, type: "matter", subject: "#1" }, clock);
+      await until("the first turn starts", async () => business() === before + 1 && !!(await worker.entries()).length);
+      const { run } = (await worker.entries())[0];
+      await until("the hub is told it's external", async () => !!(await entryOf(run))?.externalReported);
+      hub.cancel(run, clock);
+      await until("its stop is unconfirmed", async () => (await entryOf(run))?.unconfirmed !== undefined);
+      const again = runFor(hub.ingest("app", { id: `${settled}-2`, type: "matter", subject: "#1" }, clock).event).id;
+
+      clock += 6 * 60_000;
+      await worker.tick();
+      hub.sweep(clock);
+      assert.equal(runOf(run).state, "unknown");
+      const { cards } = hub.stateOf(clock);
+      assert.ok(cards.some((card: any) => /没有回音.*同一事项先等着/.test(card.text)));
+      hub.ingest("app", { id: `${settled}-other`, type: "other" }, clock);
+      const others = () => hub.stateOf(clock).runs.filter((entry: any) => entry.rule === "other");
+      await until("unrelated work goes on", () => others().every((entry: any) => entry.state === "done"));
+      for (let round = 0; round < 5; round++) await worker.tick();
+      assert.equal(runOf(again).state, "queued", "the same matter is not started beside it");
+      assert.equal(business(), before + 1);
+
+      if (settled === "result") {
+        writeFileSync(available, "ready");
+        clock += 61_000;
+        await until("its stop is read back", () => runOf(run).state === "cancelled");
+      } else hub.cancel(run, clock);
+      assert.equal(runOf(run).state, "cancelled");
+      await until("the same matter goes on", () => business() === before + 2);
+      assert.equal(runOf(again).state, "claimed");
+
+      writeFileSync(available, "ready");
+      hub.cancel(again, clock);
+      clock += 61_000;
+      await until("nothing is left", async () => {
+        clock += 1000;
+        return (await worker.entries()).length === 0;
+      });
+      assert.equal(runOf(again).state, "cancelled");
+    }
   },
 );
