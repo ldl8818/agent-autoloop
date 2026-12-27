@@ -1,12 +1,13 @@
 // Failure modes: a backup or its check fails on a real hub's database, whose indexes call functions only the hub has; a backup
 // is reported as complete without the master key needed to restore it; a backup taken while the hub runs misses what's in
-// the WAL; a restore leaves the old WAL beside the new database, or drops what's only in the WAL of the folder it reads;
+// the WAL; a restore leaves the old WAL or rollback journal beside the new database, or drops what's only in the WAL of the folder it reads;
 // a broken master.key or database is restored; a failed restore leaves new files behind or loses what it replaced,
 // its WAL included; a restore killed while copying leaves a home without its database, key or config; a database too broken to read
 // stops the restore that would replace it; an empty database is taken for a backup and put in place of a working home; a
 // restore runs while anything has the database open, a hub started some other way or between requests included; a restore runs
 // without being confirmed; a backup that fails halfway leaves its files behind, and a retry is refused as not empty; a home
-// nothing was installed in backs up an empty database and calls it a backup.
+// nothing was installed in backs up an empty database and calls it a backup. Two restores can pass the database check
+// together and move the same files, or reuse the same timestamped staging folders.
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import fs, {
@@ -34,7 +35,17 @@ import { at, setup } from "./helpers.ts";
 
 const home = setup("backup");
 const hub = await import("./hub.ts");
-const { backup, restore } = await import("../cli/backup.ts");
+const { backup, restore, restoreLock } = await import("../cli/backup.ts");
+
+test("only one restore owns a home, and a lock file left behind holds nothing up", () => {
+  const target = join(scratch, "restore-lock");
+  mkdirSync(target);
+  const release = restoreLock(target);
+  assert.throws(() => restoreLock(target), /另一个恢复正在进行/);
+  release();
+  assert.ok(existsSync(join(target, "restore.lock")));
+  restoreLock(target)();
+});
 
 const scratch = mkdtempSync(join(tmpdir(), "agent-autoloop-backup-"));
 after(() => {
@@ -185,6 +196,16 @@ test("a folder with a WAL beside its database restores what's only in the WAL", 
   assert.equal(rows(join(target, "hub.db")), 2);
 });
 
+test("a restore moves an old rollback journal to safety with the database it belongs to", async () => {
+  const source = folder();
+  withWal(source);
+  const target = folder();
+  writeFileSync(join(target, "hub.db-journal"), "old journal");
+  const { safety } = await restore(target, source);
+  assert.ok(!existsSync(join(target, "hub.db-journal")), "the old journal doesn't stay beside the restored database");
+  assert.equal(readFileSync(join(safety, "hub.db-journal"), "utf8"), "old journal", "it is kept with what it replaced");
+});
+
 test("a restore that fails halfway puts everything back, the WAL with its database", async () => {
   const target = folder();
   withWal(target);
@@ -214,6 +235,8 @@ for (const count of [incoming.length, 2, 0]) {
       db.close();
       for (const name of incoming.slice(1, count)) writeFileSync(join(target, name), "old");
     }
+    // Left behind by any restore: an empty file, there before this one too.
+    writeFileSync(join(target, "restore.lock"), "");
     const names = readdirSync(target).sort();
     const contents = () => names.map((name) => readFileSync(join(target, name)));
     const before = contents();

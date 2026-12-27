@@ -3,7 +3,7 @@
 //   "channels": { "dingtalk": { "use": "webhook", "key": "…", "url": "https://…",
 //                               "body": { "msgtype": "text", "text": { "content": "{text}" } } } }
 import { accepted, payload } from "./templates.ts";
-import type { Card, ChannelContext } from "../../host/channels.ts";
+import { deliverCard, pendingCards, type Card, type ChannelContext } from "../../host/channels.ts";
 
 function fill(template: unknown, text: string): unknown {
   if (typeof template === "string") return template.replaceAll("{text}", () => text);
@@ -37,23 +37,14 @@ function words(card: Card, platform = "") {
   return parts.filter(Boolean).join("\n\n");
 }
 
-export default async function webhook({ hub, options, log, signal }: ChannelContext) {
-  while (!signal.aborted) {
-    let card: Card | null;
-    try {
-      ({ card } = await hub.nextCard(50));
-    } catch (error) {
-      log(`couldn't reach the hub: ${error}`);
-      await new Promise((resolve) => setTimeout(resolve, 10_000));
-      continue;
-    }
-    if (!card) continue;
-    // It can't change a message once sent: an update has nothing to do.
+export default async function webhook(channel: ChannelContext) {
+  const { options } = channel;
+  for await (const card of pendingCards(channel)) {
     if (card.ref) {
-      await hub.delivered(card.id, card.version, card.ref);
+      await deliverCard(channel, card, card.ref, `card ${card.id} update not reported: `);
       continue;
     }
-    try {
+    await deliverCard(channel, card, async () => {
       const response = await fetch(options.url as string, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -65,10 +56,7 @@ export default async function webhook({ hub, options, log, signal }: ChannelCont
         signal: AbortSignal.timeout(30_000),
       });
       await accepted(String(options.platform ?? ""), response);
-      await hub.delivered(card.id, card.version, `sent-${card.id}`);
-    } catch (error) {
-      log(`card ${card.id} not sent: ${error}`);
-      await hub.failed(card.id, card.version, String(error)).catch(() => {});
-    }
+      return `sent-${card.id}`;
+    });
   }
 }

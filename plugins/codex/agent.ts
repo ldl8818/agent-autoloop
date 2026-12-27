@@ -112,11 +112,11 @@ function limitedUntil(error: string | undefined) {
   return { limitedUntil: new Date(Number.isNaN(when) ? now + 60 * 60_000 : when).toISOString() };
 }
 
-const adapter: Adapter = {
-  command: (turn) => {
-    // The elevated Windows sandbox runs as CodexSandboxUsers. Share only the supplied data, never the run token or key.
-    if (process.platform === "win32" && turn.contextFile)
-      powershell(`
+/** Adapters that supply their own browser policy can reuse the launcher without stacking instructions. */
+export const codexCommand: Adapter["command"] = (turn) => {
+  // The elevated Windows sandbox runs as CodexSandboxUsers. Share only the supplied data, never the run token or key.
+  if (process.platform === "win32" && turn.contextFile)
+    powershell(`
       try { $sid = ([Security.Principal.NTAccount]::new($env:COMPUTERNAME, 'CodexSandboxUsers')).Translate([Security.Principal.SecurityIdentifier]) }
       catch [Security.Principal.IdentityNotMappedException] { exit 0 }
       $file = ${psQuote(turn.contextFile)}
@@ -124,24 +124,28 @@ const adapter: Adapter = {
       $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'Read', 'Allow'))
       [IO.File]::SetAccessControl($file, $acl)
     `);
-    return [
-      stablePath(process.execPath),
-      "--disable-warning=ExperimentalWarning",
-      path.join(import.meta.dirname, "resume.ts"),
-      JSON.stringify({
-        program: turn.program ?? findProgram("codex", inTheApp),
-        turn: {
-          ...turn,
-          prompt:
-            "本轮通过桌面共用的 Codex App Server 运行，不要假定桌面应用的浏览器连接已带到本轮。" +
-            "网页操作使用本轮实际可用的浏览器工具，或使用规则或 Skill 中已明确配置的浏览器入口。" +
-            "业务处理和中台回执仍由本轮负责；需要本人恢复连接时，按待你处理的约定交回。\n\n" +
-            turn.prompt,
-        },
-      }),
-    ];
-  },
-  cancel: (turn) => adapter.command({ ...turn, resume: turn.resume ?? turn.session, cancel: true }),
+  return [
+    stablePath(process.execPath),
+    "--disable-warning=ExperimentalWarning",
+    path.join(import.meta.dirname, "resume.ts"),
+    JSON.stringify({
+      program: turn.program ?? findProgram("codex", inTheApp),
+      turn,
+    }),
+  ];
+};
+
+const adapter: Adapter = {
+  command: (turn) =>
+    codexCommand({
+      ...turn,
+      prompt:
+        "本轮通过桌面共用的 Codex App Server 运行，不要假定桌面应用的浏览器连接已带到本轮。" +
+        "网页操作使用本轮实际可用的浏览器工具，或使用规则或 Skill 中已明确配置的浏览器入口。" +
+        "业务处理和中台回执仍由本轮负责；需要本人恢复连接时，按待你处理的约定交回。\n\n" +
+        turn.prompt,
+    }),
+  cancel: (turn) => codexCommand({ ...turn, resume: turn.resume ?? turn.session, cancel: true }),
   read(stdout, code, stderr) {
     const seen: {
       text?: string;

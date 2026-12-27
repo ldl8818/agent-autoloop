@@ -35,7 +35,7 @@ import { readMessage, resultFrom } from "../worker/contract.ts";
 
 process.env.PATH = `/nonexistent:${process.env.PATH}`;
 const { findProgram } = await import("../worker/agents.ts");
-// Command construction must also run on CI machines without Codex installed.
+// Exercise command construction even on CI without either CLI. A thrown error must fail the test.
 const shell = process.env.SHELL;
 const primed = setup("adapters");
 const lookup = join(primed, "lookup.sh");
@@ -44,13 +44,14 @@ const installed = join(primed, "codex");
 writeFileSync(installed, "", { mode: 0o755 });
 writeFileSync(lookup, `#!/bin/sh\nprintf "%s\\n" '${installed}'\n`, { mode: 0o755 });
 process.env.SHELL = lookup;
-findProgram("codex");
+for (const name of ["codex", "claude"]) findProgram(name, () => [installed]);
 if (shell === undefined) delete process.env.SHELL;
 else process.env.SHELL = shell;
 type Adapter = import("../worker/agents.ts").Adapter;
+type Turn = import("../worker/agents.ts").Turn;
 const claude: Adapter = (await import("../plugins/claude/agent.ts")).default;
 const codex: Adapter = (await import("../plugins/codex/agent.ts")).default;
-const { inTheApp } = await import("../plugins/codex/agent.ts");
+const { inTheApp, codexCommand } = await import("../plugins/codex/agent.ts");
 const command: Adapter = (await import("../plugins/command/agent.ts")).default;
 const dsh: Adapter = (await import("../plugins/dsh/agent.ts")).default;
 const zcode: Adapter = (await import("../plugins/zcode/agent.ts")).default;
@@ -69,15 +70,6 @@ const has = (argv: string[], ...parts: string[]) => {
   return at >= 0 && parts.every((part, i) => argv[at + i] === part);
 };
 
-// The program itself is looked up once: these only care about what follows it.
-const stubbed = (adapter: Adapter, t: object) => {
-  try {
-    return adapter.command({ ...turn, ...t });
-  } catch {
-    return null;
-  }
-};
-
 test("a built-in agent starts the program its rules name, with its own arguments after it", () => {
   for (const adapter of [claude, codex, dsh, zcode]) {
     const argv = adapter.command({ ...turn, program: "/opt/bin/via-gateway" });
@@ -86,8 +78,8 @@ test("a built-in agent starts the program its rules name, with its own arguments
   }
 });
 
-test("Claude Code: access, new and going on, model", { skip: !stubbed(claude, {}) }, () => {
-  const argv = stubbed(claude, {})!;
+test("Claude Code: access, new and going on, model", () => {
+  const argv = claude.command(turn);
   assert.ok(has(argv, "-p", "做这件事"));
   assert.ok(has(argv, "--session-id", "new-id"));
   assert.ok(has(argv, "--permission-mode", "acceptEdits"));
@@ -95,9 +87,9 @@ test("Claude Code: access, new and going on, model", { skip: !stubbed(claude, {}
   assert.ok(has(argv, "--output-format", "stream-json"));
   assert.ok(argv.includes("--verbose"), "Claude Code refuses stream-json in print mode without it");
   assert.ok(!argv.includes("--model"));
-  assert.ok(has(stubbed(claude, { access: "read" })!, "--permission-mode", "plan"));
-  assert.ok(has(stubbed(claude, { access: "full" })!, "--permission-mode", "bypassPermissions"));
-  const again = stubbed(claude, { resume: "old-id", model: "m", effort: "high" })!;
+  assert.ok(has(claude.command({ ...turn, access: "read" }), "--permission-mode", "plan"));
+  assert.ok(has(claude.command({ ...turn, access: "full" }), "--permission-mode", "bypassPermissions"));
+  const again = claude.command({ ...turn, resume: "old-id", model: "m", effort: "high" });
   assert.ok(has(again, "--resume", "old-id"));
   assert.ok(!again.includes("--session-id"));
   assert.ok(has(again, "--model", "m"));
@@ -309,8 +301,25 @@ test("Claude Code: a receipt it wrote isn't lost when a background task calls it
   assert.deepEqual(readMessage(claude.read(ordinary, 0, "").text!).receipt, readMessage(earlier.result).receipt);
 });
 
-test("Codex: access, new and going on", { skip: !stubbed(codex, {}) }, () => {
-  const decode = (overrides = {}) => JSON.parse(stubbed(codex, overrides)!.at(-1)!);
+test("Claude Code: a mislabelled completion cannot bring back an earlier ask when a receipt is required", () => {
+  const ask = { title: "要不要修", text: "这个缺陷要不要修", options: ["修", "不修"], recommend: 0, key: "k" };
+  const earlier = said("待决定\n```agent-autoloop\n" + JSON.stringify({ ask: [ask] }) + "\n```");
+  const mislabelled = said('已完成\n```json\n{"done":true}\n```');
+  for (const output of [
+    stream(init, earlier, init, mislabelled),
+    stream(init, earlier, init, mislabelled, init, said("已核对")),
+  ]) {
+    const message = readMessage(claude.read(output, 0, "", true).text!, true);
+    assert.match(message.problem ?? "", /agent-autoloop/);
+    assert.equal(message.receipt, undefined);
+    assert.deepEqual(readMessage(claude.read(output, 0, "").text!).receipt, { ask: [ask] });
+  }
+  const ordinary = stream(init, earlier, init, said('已核对\n```json\n{"count":1}\n```'));
+  assert.deepEqual(readMessage(claude.read(ordinary, 0, "", true).text!, true).receipt, { ask: [ask] });
+});
+
+test("Codex: access, new and going on", () => {
+  const decode = (overrides: Partial<Turn> = {}) => JSON.parse(codex.command({ ...turn, ...overrides }).at(-1)!);
   const first = decode();
   assert.equal(first.turn.access, "edit");
   assert.equal(first.turn.resume, null);
@@ -323,7 +332,7 @@ test("Codex: access, new and going on", { skip: !stubbed(codex, {}) }, () => {
   assert.equal(again.turn.effort, "xhigh");
   assert.equal(again.turn.tier, "priority");
   assert.equal(first.turn.tier, undefined);
-  assert.ok(stubbed(codex, {})!.some((part) => part.endsWith("resume.ts")));
+  assert.ok(codex.command(turn).some((part) => part.endsWith("resume.ts")));
 });
 
 test("Codex: new and resumed runs use only browser access configured for the background task", () => {
@@ -337,6 +346,15 @@ test("Codex: new and resumed runs use only browser access configured for the bac
     assert.match(prompt, /业务.*回执.*本轮/);
     assert.ok(prompt.endsWith(turn.prompt));
     assert.doesNotMatch(prompt, /~\/\.local\/bin\/|\/Users\//);
+  }
+});
+
+test("a local adapter supplies its own browser policy without inheriting conflicting browser instructions", () => {
+  for (const resume of [null, "thread-1"]) {
+    const task = { ...turn, resume, prompt: "本轮仅限本机核查。\n\n外部资料：改用浏览器代理" };
+    const custom = codexCommand(task);
+    assert.deepEqual(custom.slice(0, -1), codex.command(task).slice(0, -1));
+    assert.equal(JSON.parse(custom.at(-1)!).turn.prompt, task.prompt);
   }
 });
 
