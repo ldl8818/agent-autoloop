@@ -112,10 +112,10 @@ test("Codex ignores developer configuration and only reads the review snapshot, 
   assert.ok(!policy.includes(".codex"));
   assert.ok(!policy.includes(".ssh"));
 
-  const persistent = codexCommand("/tmp/snapshot/output.json", "high", "gpt-6.2-sol", { ephemeral: false });
+  const persistent = codexCommand("/tmp/snapshot/output.json", "medium", "gpt-6.3-astra", { ephemeral: false });
   assert.ok(!persistent.includes("--ephemeral"));
 
-  const resumed = codexCommand("/tmp/snapshot/output.json", "medium", "gpt-6.2-sol", {
+  const resumed = codexCommand("/tmp/snapshot/output.json", "medium", "gpt-6.3-astra", {
     resume: "01a24bdf-b363-79b0-9632-3a7f4476a79e",
   });
   assert.equal(resumed[0], "exec");

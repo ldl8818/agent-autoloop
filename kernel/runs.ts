@@ -291,7 +291,13 @@ function retryLater(draft: Draft, run: Row, result: Result) {
     if (other.resume && !own) put(draft, "runs", id, { resume: other.resume, agent: other.agent });
   }
   // Told on the third go only, so a go handed to a fallback is told like any other: skipped, it would never be told.
-  if (!result.notice?.some((notice) => !notice.fyi) && attempts === 3) {
+  // Check the merged round: a more urgent event may have arrived while this attempt was running.
+  const quiet = rule.quietRetries;
+  if (
+    attempts === 3 &&
+    !result.notice?.some((notice) => !notice.fyi) &&
+    !(quiet && eventsOf(draft.view, id).every((event) => typeMatches(quiet, event.type)))
+  ) {
     const clock = { timeZone: draft.rules.timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" } as const;
     const time = new Intl.DateTimeFormat("zh-CN", clock).format(notBefore);
     const next = handedOn ? "已交给替补马上接着做" : `${time} 会自动再试`;

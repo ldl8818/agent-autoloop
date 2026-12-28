@@ -351,6 +351,44 @@ test("a required receipt failure uses the self-closing failure alert even for a 
   }
 });
 
+test("quiet retries keep explicit notices and the final stop, and never hide a merged urgent event", async () => {
+  const hub = await import("./hub.ts");
+  const before = hub.getView().get("config", "rules")!.value;
+  const next = structuredClone(before);
+  next.rules[0].quietRetries = ["feedback.new"];
+  try {
+    clean();
+    hub.execute("rules", [next], at(0));
+    ingest("app", note(1), at(1));
+    for (let attempt = 1; attempt <= 10; attempt++) {
+      const now = at(attempt * 60);
+      const job = claim("w1", now)!;
+      assert.equal("quietRetries" in job.rule, false, "the server policy stays off the wire");
+      assert.equal(job.attempt, attempt);
+      const notice = attempt === 4 ? [{ title: "需要帮助", text: "仍有影响" }] : [];
+      finish(job.run, job.token, { outcome: "failed", error: "暂时失败", notice }, now);
+      if (attempt === 3) assert.deepEqual(told(), []);
+      if (attempt === 4)
+        assert.deepEqual(
+          told().map((card) => card.text),
+          ["仍有影响"],
+        );
+    }
+    assert.equal(told().length, 2);
+    assert.match(told()[1].text, /连续 10 次.*不再自动重试/);
+
+    ingest("app", note(2), at(601));
+    for (const minute of [601, 606, 616]) {
+      const job = claim("w1", at(minute))!;
+      if (minute === 616) ingest("app", note(2, "urgent"), at(minute));
+      finish(job.run, job.token, { outcome: "failed", error: "暂时失败" }, at(minute));
+    }
+    assert.match(told()[2].text, /连续 3 次/);
+  } finally {
+    hub.execute("rules", [before], at(617));
+  }
+});
+
 test("the failing card carries the last line of a long error, its end when it's long, and says where the whole of it is", () => {
   clean();
   ingest("app", note(1), at(0));

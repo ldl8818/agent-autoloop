@@ -33,6 +33,8 @@ type RuleOptions = RuleWords & {
   parallel?: number;
   maxActive?: number;
   resume?: boolean;
+  /** Omit the third-failure card only when every event in the retry matches one of these types. */
+  quietRetries?: string[];
   emits?: EventFilter;
   /** A done round of this rule has to carry a receipt: one that ends on a plain line is sent back to be rewritten,
    * and one that still has none after the asks is a failure, not work done. Off by default. */

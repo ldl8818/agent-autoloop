@@ -90,6 +90,7 @@ function checkRule(issues: string[], rules: Rules, rule: Rule, names: Set<string
     ["maxActive", isCount, "要是正整数", true],
     ["resume", (value) => typeof value === "boolean", "只能是 true 或 false", true],
     ["tell", (value) => TELLS.includes(value as string), `只能是 ${TELLS.join("、")}`, true],
+    ["quietRetries", isTypes, "要是事件类型的列表，可以用 x.* 或 *", true],
     ["emits", isObject, "要是一个对象", true],
     ["channels", isSomeWords, "要是通道编号的列表", true],
     ["doneRequiresReceipt", (value) => typeof value === "boolean", "只能是 true 或 false", true],

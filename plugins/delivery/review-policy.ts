@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { AGENT, REPO, type Reviewer, type Settings } from "./project.ts";
 
-export const DEFAULT_MODEL = "gpt-6.2-sol";
-export const DEFAULT_EFFORT = "high";
+export const DEFAULT_MODEL = "gpt-6.3-astra";
+export const DEFAULT_EFFORT = "medium";
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
 export type NamedReviewer = Reviewer & { name: string };
